@@ -1,0 +1,207 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Release even without changes, bumping this part of the version
+        type: choice
+        options: [patch, minor, major]
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PLATFORMS: linux/amd64,linux/arm64
+  # renovate: datasource=go depName=golang.org/x/vuln
+  GOVULNCHECK_VERSION: v1.11.0
+  # renovate: datasource=github-releases depName=golangci/golangci-lint
+  GOLANGCI_LINT_VERSION: v2.16.0
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go test -race ./...
+
+  lint:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: golangci/golangci-lint-action@d583c34f0599d37dbac4a198b9c83201be380893 # v9.3.0
+        with:
+          version: ${{ env.GOLANGCI_LINT_VERSION }}
+      - run: go mod tidy -diff
+      - run: go run "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION" ./...
+
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      package: ${{ steps.meta.outputs.package }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: meta
+        run: |
+          repo="${GITHUB_REPOSITORY,,}"
+          echo "image=ghcr.io/${repo}" >> "$GITHUB_OUTPUT"
+          echo "package=${repo#*/}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: ${{ env.PLATFORMS }}
+          outputs: type=oci,dest=${{ runner.temp }}/images/image.tar
+          provenance: false
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=MIT
+          cache-from: type=gha
+          cache-to: ${{ github.ref == 'refs/heads/master' && 'type=gha,mode=max' || '' }}
+
+      - name: Split image per platform
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          for platform in ${PLATFORMS//,/ }; do
+            arch="${platform#*/}"
+            skopeo copy --override-arch "$arch" \
+              "oci-archive:$RUNNER_TEMP/images/image.tar" \
+              "docker-archive:$RUNNER_TEMP/images/image-$arch.tar:$IMAGE:latest"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: images
+          path: ${{ runner.temp }}/images
+          retention-days: 1
+
+  smoke:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    name: smoke (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    env:
+      ARCH: ${{ matrix.arch }}
+      IMAGE: ${{ needs.build.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: images
+          path: ${{ runner.temp }}/images
+
+      - name: Load image
+        run: |
+          docker load --input "$RUNNER_TEMP/images/image-$ARCH.tar"
+          actual="$(docker image inspect --format '{{.Architecture}}' "$IMAGE:latest")"
+          [ "$actual" = "$ARCH" ] || { echo "::error::Loaded a ${actual} image, expected ${ARCH}"; exit 1; }
+
+      - run: tests/smoke.sh "$IMAGE:latest"
+
+  release:
+    needs: [test, lint, build, smoke]
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Pick the next version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          last=$(git tag --list 'v*.*.*' --sort=-v:refname | head -n1)
+          [[ -z $last || $last =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Unexpected latest tag $last"; exit 1; }
+          if [ -z "$last" ]; then
+            next=v0.1.0
+          # Releases only for changes to what .dockerignore lets into the image.
+          elif [ "$GITHUB_EVENT_NAME" = push ] && git diff --quiet "$last" -- Dockerfile go.mod go.sum cmd internal ':!*_test.go' ':!**/testdata'; then
+            exit 0
+          else
+            IFS=. read -r major minor patch <<< "${last#v}"
+            case $BUMP in
+              major) next=v$((major + 1)).0.0 ;;
+              minor) next=v$major.$((minor + 1)).0 ;;
+              *) next=v$major.$minor.$((patch + 1)) ;;
+            esac
+          fi
+          echo "version=$next" >> "$GITHUB_OUTPUT"
+
+      - if: steps.version.outputs.version
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: images
+          path: ${{ runner.temp }}/images
+
+      - name: Push the tested image and release
+        if: steps.version.outputs.version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ needs.build.outputs.image }}
+          VERSION: ${{ steps.version.outputs.version }}
+          REGISTRY_USER: ${{ github.actor }}
+        run: |
+          skopeo login ghcr.io --username "$REGISTRY_USER" --password-stdin <<< "$GH_TOKEN"
+          for tag in "${VERSION#v}" latest; do
+            skopeo copy --all --preserve-digests \
+              "oci-archive:$RUNNER_TEMP/images/image.tar" "docker://$IMAGE:$tag"
+          done
+          gh release create "$VERSION" --target "$GITHUB_SHA" --generate-notes
+
+      - name: Delete old untagged images
+        if: steps.version.outputs.version
+        uses: dataaxiom/ghcr-cleanup-action@ac45a8c04b1eb4b27974ca79a0a74f344c93664b # v1.3.0
+        with:
+          package: ${{ needs.build.outputs.package }}
+          keep-n-untagged: 5
+          older-than: 90 days
