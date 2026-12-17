@@ -1,0 +1,24 @@
+# syntax=docker/dockerfile:1
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS build
+
+WORKDIR /build
+COPY go.mod go.sum ./
+RUN go mod download && go mod verify
+
+COPY cmd ./cmd
+COPY internal ./internal
+ARG TARGETOS TARGETARCH
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
+    go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o /out/acl-sync ./cmd/acl-sync
+
+FROM scratch AS runtime
+
+COPY --link --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --link --from=build /out/acl-sync /acl-sync
+
+USER 65525:65525
+
+HEALTHCHECK --interval=1m --timeout=5s --start-period=2m --start-interval=2s \
+    CMD ["/acl-sync", "healthcheck"]
+
+ENTRYPOINT ["/acl-sync"]

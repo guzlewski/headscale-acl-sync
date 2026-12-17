@@ -1,0 +1,23 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:best-practices", "customManagers:githubActionsVersions"],
+  "assignees": ["guzlewski"],
+  "assignAutomerge": true,
+  "postUpdateOptions": ["gomodTidy"],
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "automerge": true
+  },
+  "packageRules": [
+    {
+      "matchUpdateTypes": ["minor", "patch", "pin", "pinDigest", "digest"],
+      "minimumReleaseAge": "3 days",
+      "automerge": true
+    },
+    {
+      "description": "Update Go in go.mod and the builder image together",
+      "matchPackageNames": ["go", "docker.io/library/golang"],
+      "groupName": "Go"
+    }
+  ]
+}
