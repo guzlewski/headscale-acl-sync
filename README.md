@@ -232,7 +232,7 @@ a tmpfs for each container that stays writable when the root filesystem is read-
   as text. Group membership and activity are checked on Authentik's results too, not only through its
   query filters.
 - The base image and GitHub Actions are pinned by digest, and Go modules by `go.sum`. CI runs
-  `govulncheck`.
+  `govulncheck` on every change and every week.
 
 ## Maintenance
 
@@ -249,6 +249,13 @@ The image is published for `linux/amd64` and `linux/arm64` with the following ta
 
 - `ghcr.io/guzlewski/headscale-acl-sync:latest`: the latest release.
 - `ghcr.io/guzlewski/headscale-acl-sync:VERSION`: a specific release, for example `0.1.0`.
+
+Every image has a build provenance attestation that records the commit and workflow it was built from.
+To read it, run the following command:
+
+```sh
+docker buildx imagetools inspect ghcr.io/guzlewski/headscale-acl-sync:latest --format '{{json .Provenance}}'
+```
 
 Renovate keeps the dependencies up to date, including Go in `go.mod` and the builder image together. It
 merges updates other than major ones automatically, 3 days after their release, once CI passes. Every
