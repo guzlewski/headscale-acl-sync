@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Smoke tests for the acl-sync image, run in hardened containers against fake APIs.
-# Usage: tests/smoke.sh IMAGE      e.g. tests/smoke.sh ghcr.io/owner/headscale-acl-sync:latest
+# Usage: tests/smoke.sh IMAGE, for example tests/smoke.sh ghcr.io/owner/headscale-acl-sync:latest
 set -euo pipefail
 umask 022
 
