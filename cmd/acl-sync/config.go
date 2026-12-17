@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,14 +17,18 @@ const (
 	minInterval     = 30 * time.Second
 )
 
+var discordHosts = []string{"discord.com", "discordapp.com", "canary.discord.com", "ptb.discord.com"}
+
 type config struct {
-	authentikURL   *url.URL
-	headscaleURL   *url.URL
-	authentikToken string
-	headscaleKey   string
-	prefix         string
-	interval       time.Duration
-	dryRun         bool
+	authentikURL      *url.URL
+	headscaleURL      *url.URL
+	authentikToken    string
+	headscaleKey      string
+	prefix            string
+	accessGroup       string
+	discordWebhookURL string
+	interval          time.Duration
+	dryRun            bool
 }
 
 func loadConfig(getenv func(string) string) (config, error) {
@@ -51,7 +56,13 @@ func loadConfig(getenv func(string) string) (config, error) {
 	if cfg.dryRun, err = strconv.ParseBool(dryRun); err != nil {
 		errs = append(errs, fmt.Errorf("DRY_RUN: %q is not a boolean", dryRun))
 	}
+	if path := getenv("DISCORD_WEBHOOK_URL_FILE"); path != "" {
+		if cfg.discordWebhookURL, err = readWebhookURL(path); err != nil {
+			errs = append(errs, fmt.Errorf("DISCORD_WEBHOOK_URL_FILE: %w", err))
+		}
+	}
 	cfg.prefix = env("GROUP_PREFIX", "headscale-")
+	cfg.accessGroup = getenv("ACCESS_GROUP")
 	return cfg, errors.Join(errs...)
 }
 
@@ -96,4 +107,18 @@ func readSecret(path string) (string, error) {
 		return "", fmt.Errorf("%s is empty", path)
 	}
 	return secret, nil
+}
+
+// readWebhookURL never puts the URL in an error: its token lets anyone post.
+func readWebhookURL(path string) (string, error) {
+	raw, err := readSecret(path)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || !slices.Contains(discordHosts, u.Host) ||
+		!strings.HasPrefix(u.Path, "/api/webhooks/") {
+		return "", fmt.Errorf("%s doesn't contain a Discord webhook URL, such as https://discord.com/api/webhooks/ID/TOKEN", path)
+	}
+	return raw, nil
 }

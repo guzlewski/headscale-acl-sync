@@ -5,11 +5,13 @@ Usage: fake_api.py STATE_DIR
 
 Listens on a free port on 127.0.0.1 and writes it to STATE_DIR/port. Serves the policy in
 STATE_DIR/policy and saves every policy written to it there, counting writes in
-STATE_DIR/writes.
+STATE_DIR/writes. Appends the ID of every node it expires to STATE_DIR/expired.
 """
 import json
 import pathlib
+import re
 import sys
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -22,8 +24,22 @@ GROUPS = {
         {"email": "bob@example.com", "is_active": False},
     ],
     "headscale-dev": [{"email": "bob@example.com", "is_active": True}],
+    "headscale": [{"email": "alice@example.com", "is_active": True}, {"email": "carol@example.com", "is_active": True}],
 }
-HEADSCALE_USERS = [{"email": "alice@example.com"}, {"email": "bob@example.com"}, {"email": "carol@example.com"}]
+HEADSCALE_USERS = [{"email": f"{name}@example.com"} for name in ("alice", "bob", "carol", "dave")]
+
+
+def node(node_id, name, user, email, provider="oidc", tags=()):
+    return {"id": str(node_id), "givenName": name, "expiry": None, "tags": list(tags),
+            "user": {"name": user, "email": email, "provider": provider}}
+
+
+NODES = [
+    node(1, "alice-laptop", "alice", "alice@example.com"),
+    node(2, "bob-phone", "bob", "bob@example.com"),
+    node(3, "router", "tagged-devices", "", provider="", tags=["tag:router"]),
+    node(4, "dave-server", "dave", "dave@example.com", provider=""),
+]
 
 state = pathlib.Path(sys.argv[1])
 
@@ -50,10 +66,24 @@ class Handler(BaseHTTPRequestHandler):
                        if m["is_active"] or query.get("is_active") != "true"])
         elif url.path == "/api/v1/user":
             self.reply(200, {"users": HEADSCALE_USERS})
+        elif url.path == "/api/v1/node":
+            self.reply(200, {"nodes": NODES})
         elif url.path == "/api/v1/policy":
             self.reply(200, {"policy": (state / "policy").read_text()})
         else:
             self.reply(404, {"error": "not found"})
+
+    def do_POST(self):
+        expire = re.fullmatch(r"/api/v1/node/(\d+)/expire", self.path)
+        nodes = [n for n in NODES if expire and n["id"] == expire[1]]
+        if not self.authorized():
+            return self.reply(401, {"error": "unauthorized"})
+        if not nodes:
+            return self.reply(404, {"error": "not found"})
+        nodes[0]["expiry"] = datetime.now(timezone.utc).isoformat()
+        with open(state / "expired", "a") as expired:
+            expired.write(nodes[0]["id"] + "\n")
+        self.reply(200, {"node": nodes[0]})
 
     def do_PUT(self):
         if not self.authorized():

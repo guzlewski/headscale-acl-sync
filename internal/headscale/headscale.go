@@ -1,9 +1,11 @@
-// Package headscale reads users and the policy from Headscale and writes the policy.
+// Package headscale is a client for the Headscale API.
 package headscale
 
 import (
 	"context"
 	"net/url"
+	"strconv"
+	"time"
 
 	"github.com/guzlewski/headscale-acl-sync/internal/api"
 )
@@ -14,11 +16,28 @@ func New(baseURL *url.URL, apiKey string) *Client {
 	return &Client{api.New(baseURL.JoinPath("api/v1"), apiKey)}
 }
 
+type Node struct {
+	ID        uint64     `json:"id,string"`
+	GivenName string     `json:"givenName"`
+	Tags      []string   `json:"tags"`
+	Expiry    *time.Time `json:"expiry"`
+	User      User       `json:"user"`
+}
+
+type User struct {
+	Name     string `json:"name"`
+	Email    string `json:"email"`
+	Provider string `json:"provider"`
+}
+
+// Expired treats the zero time like no expiry, as Headscale does.
+func (n Node) Expired(now time.Time) bool {
+	return n.Expiry != nil && !n.Expiry.IsZero() && !n.Expiry.After(now)
+}
+
 func (c *Client) UserEmails(ctx context.Context) ([]string, error) {
 	var resp struct {
-		Users []struct {
-			Email string `json:"email"`
-		} `json:"users"`
+		Users []User `json:"users"`
 	}
 	if err := c.api.Get(ctx, "user", nil, &resp); err != nil {
 		return nil, err
@@ -30,6 +49,18 @@ func (c *Client) UserEmails(ctx context.Context) ([]string, error) {
 		}
 	}
 	return emails, nil
+}
+
+func (c *Client) Nodes(ctx context.Context) ([]Node, error) {
+	var resp struct {
+		Nodes []Node `json:"nodes"`
+	}
+	err := c.api.Get(ctx, "node", nil, &resp)
+	return resp.Nodes, err
+}
+
+func (c *Client) ExpireNode(ctx context.Context, id uint64) error {
+	return c.api.Post(ctx, "node/"+strconv.FormatUint(id, 10)+"/expire")
 }
 
 func (c *Client) Policy(ctx context.Context) (string, error) {

@@ -22,8 +22,10 @@ func New(baseURL *url.URL, token string) *Client {
 }
 
 type group struct {
-	PK   string `json:"pk"`
-	Name string `json:"name"`
+	PK      string   `json:"pk"`
+	Name    string   `json:"name"`
+	Parent  string   `json:"parent"` // Authentik 2025.10; later versions allow several parents
+	Parents []string `json:"parents"`
 }
 
 type user struct {
@@ -35,7 +37,7 @@ type user struct {
 // GroupMembers checks the query filters again on the results: Authentik ignores unknown query
 // parameters, so a renamed filter would otherwise put every user into every group.
 func (c *Client) GroupMembers(ctx context.Context, prefix string) (map[string][]string, error) {
-	groups, err := list[group](ctx, c.api, "core/groups/", url.Values{"include_users": {"false"}})
+	groups, err := c.groups(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -44,22 +46,84 @@ func (c *Client) GroupMembers(ctx context.Context, prefix string) (map[string][]
 		if !strings.HasPrefix(g.Name, prefix) {
 			continue
 		}
-		users, err := list[user](ctx, c.api, "core/users/", url.Values{
-			"groups_by_name": {g.Name},
-			"is_active":      {"true"},
-		})
+		if members[g.Name], err = c.members(ctx, g); err != nil {
+			return nil, err
+		}
+	}
+	return members, nil
+}
+
+// MembersWithSubgroups counts members of child groups, as Authentik's group bindings do. Unlike
+// GroupMembers, it fails for a missing group: its caller acts on everyone who isn't a member.
+func (c *Client) MembersWithSubgroups(ctx context.Context, name string) ([]string, error) {
+	groups, err := c.groups(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tree := subtree(groups, name)
+	if tree == nil {
+		return nil, fmt.Errorf("group %q not found in Authentik", name)
+	}
+	var emails []string
+	for _, g := range tree {
+		members, err := c.members(ctx, g)
 		if err != nil {
 			return nil, err
 		}
-		emails := []string{}
-		for _, u := range users {
-			if u.IsActive && slices.Contains(u.GroupPKs, g.PK) {
-				emails = append(emails, u.Email)
+		emails = append(emails, members...)
+	}
+	slices.Sort(emails)
+	return slices.Compact(emails), nil
+}
+
+func subtree(groups []group, name string) []group {
+	children := map[string][]group{}
+	var tree []group
+	for _, g := range groups {
+		for _, parent := range g.Parents {
+			children[parent] = append(children[parent], g)
+		}
+		if g.Parent != "" {
+			children[g.Parent] = append(children[g.Parent], g)
+		}
+		if g.Name == name {
+			tree = []group{g}
+		}
+	}
+	if tree == nil {
+		return nil
+	}
+	seen := map[string]bool{tree[0].PK: true}
+	for i := 0; i < len(tree); i++ {
+		for _, child := range children[tree[i].PK] {
+			if !seen[child.PK] {
+				seen[child.PK] = true
+				tree = append(tree, child)
 			}
 		}
-		members[g.Name] = emails
 	}
-	return members, nil
+	return tree
+}
+
+func (c *Client) groups(ctx context.Context) ([]group, error) {
+	return list[group](ctx, c.api, "core/groups/", url.Values{"include_users": {"false"}})
+}
+
+func (c *Client) members(ctx context.Context, g group) ([]string, error) {
+	users, err := list[user](ctx, c.api, "core/users/", url.Values{
+		"groups_by_name": {g.Name},
+		"is_active":      {"true"},
+	})
+	if err != nil {
+		return nil, err
+	}
+	emails := []string{}
+	for _, u := range users {
+		if u.IsActive && u.Email != "" && slices.Contains(u.GroupPKs, g.PK) {
+			emails = append(emails, u.Email)
+		}
+	}
+	return emails, nil
 }
 
 func list[T any](ctx context.Context, client *api.Client, path string, filters url.Values) ([]T, error) {

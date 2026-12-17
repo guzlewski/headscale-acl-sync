@@ -40,6 +40,10 @@ func (c *Client) Get(ctx context.Context, path string, query url.Values, out any
 	return c.do(ctx, http.MethodGet, path, query, nil, out)
 }
 
+func (c *Client) Post(ctx context.Context, path string) error {
+	return c.do(ctx, http.MethodPost, path, nil, nil, nil)
+}
+
 func (c *Client) Put(ctx context.Context, path string, body any) error {
 	b, err := json.Marshal(body)
 	if err != nil {
@@ -49,7 +53,7 @@ func (c *Client) Put(ctx context.Context, path string, body any) error {
 }
 
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body io.Reader, out any) error {
-	endpoint := c.baseURL.JoinPath(path) //nolint:gosec // G125: callers pass constant paths
+	endpoint := c.baseURL.JoinPath(path) //nolint:gosec // G125: callers build paths from constants and numeric IDs
 	endpoint.RawQuery = query.Encode()
 	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), body)
 	if err != nil {

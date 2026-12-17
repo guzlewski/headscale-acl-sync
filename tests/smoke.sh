@@ -9,7 +9,7 @@ WORKDIR="$(mktemp -d)"
 chmod 755 "$WORKDIR"  # the container runs as a non-root user and must read mounted files
 FAKE_PID=
 cleanup() {
-  docker rm -f "$NAME-dry" "$NAME-live" "$NAME-again" "$NAME-denied" >/dev/null 2>&1 || true
+  docker rm -f "$NAME-dry" "$NAME-live" "$NAME-again" "$NAME-denied" "$NAME-nogroup" >/dev/null 2>&1 || true
   [ -z "$FAKE_PID" ] || kill "$FAKE_PID" 2>/dev/null || true
   rm -rf "$WORKDIR"
 }
@@ -25,6 +25,7 @@ start() {
   mkdir "$WORKDIR/$name"
   printf %s "$token" > "$WORKDIR/$name/acl_sync_authentik_token"
   printf %s headscale-key > "$WORKDIR/$name/acl_sync_headscale_api_key"
+  printf %s https://discord.com/api/webhooks/1/s3cr3t > "$WORKDIR/$name/acl_sync_discord_webhook_url"
   docker run -d --name "$name" \
     --network host \
     --read-only \
@@ -57,6 +58,7 @@ expect_log() {
 }
 
 writes() { cat "$WORKDIR/writes" 2>/dev/null || echo 0; }
+expired() { paste -sd, "$WORKDIR/expired" 2>/dev/null || true; }
 
 section "Image"
 
@@ -102,14 +104,19 @@ for _ in {1..20}; do [ -s "$WORKDIR/port" ] && break; sleep 0.25; done
 API="http://127.0.0.1:$(cat "$WORKDIR/port")"
 original_policy="$(cat "$WORKDIR/policy")"
 
-start "$NAME-dry" authentik-token -e DRY_RUN=true
+start "$NAME-dry" authentik-token -e DRY_RUN=true -e ACCESS_GROUP=headscale
 wait_until_healthy "$NAME-dry" "dry run: synced"
 expect_log "$NAME-dry" 'group=group:admins from=[old@example.com] to=[alice@example.com] dry_run=true'
+expect_log "$NAME-dry" 'msg="node expired" node=bob-phone owner=bob@example.com dry_run=true'
 [ "$(writes)" = 0 ] && [ "$(cat "$WORKDIR/policy")" = "$original_policy" ] || fail "dry run wrote the policy"
 pass "dry run: policy not written"
+[ -z "$(expired)" ] || fail "dry run expired nodes $(expired)"
+pass "dry run: no node expired"
 docker rm -f "$NAME-dry" >/dev/null
 
-start "$NAME-live" authentik-token
+# discord.com points to this host, where posting fails without leaving it.
+start "$NAME-live" authentik-token -e ACCESS_GROUP=headscale \
+  -e DISCORD_WEBHOOK_URL_FILE=/run/secrets/acl_sync_discord_webhook_url --add-host discord.com:127.0.0.1
 wait_until_healthy "$NAME-live" "live: synced"
 [ "$(writes)" = 1 ] || fail "live: policy written $(writes) times, want 1"
 expected='// Managed by hand, except for the groups
@@ -127,14 +134,27 @@ expected='// Managed by hand, except for the groups
 [ "$(cat "$WORKDIR/policy")" = "$expected" ] || fail "live: policy:"$'\n'"$(cat "$WORKDIR/policy")"
 pass "live: only the changed groups rewritten"
 expect_log "$NAME-live" 'msg="group changed" group=group:ops from=[] to=[carol@example.com]'
+expect_log "$NAME-live" 'msg="node expired" node=bob-phone owner=bob@example.com'
+[ "$(expired)" = 2 ] || fail "live: expired nodes $(expired), want only bob-phone (2)"
+pass "live: only the OIDC node outside the access group expired, not the tagged or CLI one"
+expect_log "$NAME-live" 'level=WARN msg="notification failed"'
+if grep -qF s3cr3t <<< "$(docker logs "$NAME-live" 2>&1)"; then fail "live: logged the webhook URL"; fi
+pass "live: a failed notification is only a warning and doesn't log the webhook URL"
 docker stop -t 5 "$NAME-live" >/dev/null
 [ "$(docker inspect -f '{{.State.ExitCode}}' "$NAME-live")" = 143 ] || fail "live: did not stop on SIGTERM"
 pass "live: stops on SIGTERM"
 
-start "$NAME-again" authentik-token
+start "$NAME-again" authentik-token -e ACCESS_GROUP=headscale
 wait_until_healthy "$NAME-again" "again: synced"
 [ "$(writes)" = 1 ] || fail "again: unchanged policy written again"
 pass "again: unchanged policy not written"
+[ "$(expired)" = 2 ] || fail "again: expired nodes $(expired), want no new ones"
+pass "again: expired node not expired again"
+
+start "$NAME-nogroup" authentik-token -e ACCESS_GROUP=nonexistent
+expect_log "$NAME-nogroup" 'group \"nonexistent\" not found in Authentik'
+[ "$(expired)" = 2 ] || fail "nogroup: expired nodes $(expired)"
+pass "nogroup: no node expired"
 
 start "$NAME-denied" wrong-token
 expect_log "$NAME-denied" 'msg="sync failed"'

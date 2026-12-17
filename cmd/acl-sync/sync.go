@@ -2,34 +2,52 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
 	"strings"
 
+	"github.com/guzlewski/headscale-acl-sync/internal/headscale"
 	"github.com/guzlewski/headscale-acl-sync/internal/policy"
 )
 
 type authentikAPI interface {
 	GroupMembers(ctx context.Context, prefix string) (map[string][]string, error)
+	MembersWithSubgroups(ctx context.Context, name string) ([]string, error)
 }
 
 type headscaleAPI interface {
 	UserEmails(ctx context.Context) ([]string, error)
 	Policy(ctx context.Context) (string, error)
 	SetPolicy(ctx context.Context, policy string) error
+	Nodes(ctx context.Context) ([]headscale.Node, error)
+	ExpireNode(ctx context.Context, id uint64) error
+}
+
+type notifier interface {
+	Notify(ctx context.Context, lines []string) error
 }
 
 type syncer struct {
-	authentik authentikAPI
-	headscale headscaleAPI
-	prefix    string
-	dryRun    bool
-	log       *slog.Logger
+	authentik   authentikAPI
+	headscale   headscaleAPI
+	notifier    notifier
+	prefix      string
+	accessGroup string
+	dryRun      bool
+	log         *slog.Logger
+	seen        map[uint64]bool
+	unsent      []string
 }
 
-// sync reads the policy last, right before writing it: Headscale cannot reject a write based on
-// a stale read.
-func (s syncer) sync(ctx context.Context) error {
+// Cutting off access mustn't depend on the policy, so syncNodes runs even when syncGroups fails.
+func (s *syncer) sync(ctx context.Context) error {
+	return errors.Join(s.syncGroups(ctx), s.syncNodes(ctx))
+}
+
+// syncGroups reads the policy last, right before writing it: Headscale cannot reject a write based
+// on a stale read.
+func (s *syncer) syncGroups(ctx context.Context) error {
 	wanted, err := s.wantedGroups(ctx)
 	if err != nil {
 		return err
@@ -48,16 +66,19 @@ func (s syncer) sync(ctx context.Context) error {
 		}
 	}
 	for _, change := range changes {
-		attrs := []any{"group", change.Group, "from", change.From, "to", change.To}
-		if s.dryRun {
-			attrs = append(attrs, "dry_run", true)
-		}
-		s.log.Info("group changed", attrs...)
+		s.logChange("group changed", "group", change.Group, "from", change.From, "to", change.To)
 	}
 	return nil
 }
 
-func (s syncer) wantedGroups(ctx context.Context) (map[string][]string, error) {
+func (s *syncer) logChange(msg string, attrs ...any) {
+	if s.dryRun {
+		attrs = append(attrs, "dry_run", true)
+	}
+	s.log.Info(msg, attrs...)
+}
+
+func (s *syncer) wantedGroups(ctx context.Context) (map[string][]string, error) {
 	emails, err := s.headscale.UserEmails(ctx)
 	if err != nil {
 		return nil, err

@@ -51,24 +51,28 @@ func TestLoadConfigDefaults(t *testing.T) {
 
 func TestLoadConfigFromTheEnvironment(t *testing.T) {
 	cfg, err := loadConfig(testEnv(t, map[string]string{
-		"AUTHENTIK_URL": "https://auth.example.com/sub",
-		"HEADSCALE_URL": "https://hs.example.com",
-		"GROUP_PREFIX":  "vpn-",
-		"SYNC_INTERVAL": "1m",
-		"DRY_RUN":       "1",
+		"AUTHENTIK_URL":            "https://auth.example.com/sub",
+		"HEADSCALE_URL":            "https://hs.example.com",
+		"GROUP_PREFIX":             "vpn-",
+		"ACCESS_GROUP":             "vpn",
+		"DISCORD_WEBHOOK_URL_FILE": writeFile(t, "webhook", "https://discord.com/api/webhooks/1/abc\n"),
+		"SYNC_INTERVAL":            "1m",
+		"DRY_RUN":                  "1",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	want := config{
-		authentikURL:   mustParseURL(t, "https://auth.example.com/sub"),
-		headscaleURL:   mustParseURL(t, "https://hs.example.com"),
-		authentikToken: "ak-token",
-		headscaleKey:   "hs-key",
-		prefix:         "vpn-",
-		interval:       time.Minute,
-		dryRun:         true,
+		authentikURL:      mustParseURL(t, "https://auth.example.com/sub"),
+		headscaleURL:      mustParseURL(t, "https://hs.example.com"),
+		authentikToken:    "ak-token",
+		headscaleKey:      "hs-key",
+		prefix:            "vpn-",
+		accessGroup:       "vpn",
+		discordWebhookURL: "https://discord.com/api/webhooks/1/abc",
+		interval:          time.Minute,
+		dryRun:            true,
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Errorf("config %+v\nwant %+v", cfg, want)
@@ -94,6 +98,39 @@ func TestLoadConfigRejectsInvalidValues(t *testing.T) {
 
 			if !errorContains(err, tt.wantErr) {
 				t.Errorf("error %v, want one containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestLoadConfigAcceptsEveryDiscordWebhookHost(t *testing.T) {
+	for _, host := range []string{"discord.com", "discordapp.com", "canary.discord.com", "ptb.discord.com"} {
+		raw := "https://" + host + "/api/webhooks/1/abc"
+
+		cfg, err := loadConfig(testEnv(t, map[string]string{"DISCORD_WEBHOOK_URL_FILE": writeFile(t, "webhook", raw)}))
+
+		if err != nil || cfg.discordWebhookURL != raw {
+			t.Errorf("%s: got %q, %v", host, cfg.discordWebhookURL, err)
+		}
+	}
+}
+
+func TestLoadConfigRejectsOtherWebhookURLsWithoutPrintingThem(t *testing.T) {
+	tests := map[string]string{ //nolint:gosec // G101: fake webhook URLs
+		"http":        "http://discord.com/api/webhooks/1/s3cr3t",
+		"other host":  "https://discord.com.example/api/webhooks/1/s3cr3t",
+		"port":        "https://discord.com:8443/api/webhooks/1/s3cr3t",
+		"user info":   "https://user:s3cr3t@discord.com/api/webhooks/1/x",
+		"other path":  "https://discord.com/api/channels/1/s3cr3t",
+		"path prefix": "https://discord.com/api/webhooksX/1/s3cr3t",
+		"not a URL":   "https://discord.com/%zz/s3cr3t",
+	}
+	for name, raw := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, err := loadConfig(testEnv(t, map[string]string{"DISCORD_WEBHOOK_URL_FILE": writeFile(t, "webhook", raw)}))
+
+			if !errorContains(err, "doesn't contain a Discord webhook URL") || strings.Contains(err.Error(), "s3cr3t") {
+				t.Errorf("error %v, want a rejection without the URL", err)
 			}
 		})
 	}

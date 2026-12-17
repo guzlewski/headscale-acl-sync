@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+
+	"github.com/guzlewski/headscale-acl-sync/internal/headscale"
 )
 
 type fakeAuthentik struct {
@@ -24,16 +26,40 @@ func (f fakeAuthentik) GroupMembers(_ context.Context, prefix string) (map[strin
 	return groups, f.err
 }
 
-type fakeHeadscale struct {
-	emails   []string
-	policy   string
-	writes   int
-	readErr  error
-	writeErr error
+func (f fakeAuthentik) MembersWithSubgroups(_ context.Context, name string) ([]string, error) {
+	return f.groups[name], f.err
 }
 
-func (f *fakeHeadscale) UserEmails(context.Context) ([]string, error) { return f.emails, f.readErr }
-func (f *fakeHeadscale) Policy(context.Context) (string, error)       { return f.policy, f.readErr }
+type fakeHeadscale struct {
+	emails    []string
+	policy    string
+	writes    int
+	readErr   error
+	writeErr  error
+	nodes     []headscale.Node
+	nodesErr  error
+	expired   []uint64
+	expireErr map[uint64]error
+}
+
+func (f *fakeHeadscale) UserEmails(context.Context) ([]string, error) {
+	if f.readErr != nil {
+		return nil, f.readErr
+	}
+	return f.emails, nil
+}
+
+func (f *fakeHeadscale) Policy(context.Context) (string, error) { return f.policy, f.readErr }
+
+func (f *fakeHeadscale) Nodes(context.Context) ([]headscale.Node, error) { return f.nodes, f.nodesErr }
+
+func (f *fakeHeadscale) ExpireNode(_ context.Context, id uint64) error {
+	if err := f.expireErr[id]; err != nil {
+		return err
+	}
+	f.expired = append(f.expired, id)
+	return nil
+}
 
 func (f *fakeHeadscale) SetPolicy(_ context.Context, policy string) error {
 	if f.writeErr != nil {
@@ -44,9 +70,9 @@ func (f *fakeHeadscale) SetPolicy(_ context.Context, policy string) error {
 	return nil
 }
 
-func newTestSyncer(authentik fakeAuthentik, headscale *fakeHeadscale, dryRun bool) (syncer, *bytes.Buffer) {
+func newTestSyncer(authentik fakeAuthentik, headscale *fakeHeadscale, dryRun bool) (*syncer, *bytes.Buffer) {
 	var logs bytes.Buffer
-	return syncer{
+	return &syncer{
 		authentik: authentik,
 		headscale: headscale,
 		prefix:    "headscale-",
@@ -55,7 +81,7 @@ func newTestSyncer(authentik fakeAuthentik, headscale *fakeHeadscale, dryRun boo
 	}, &logs
 }
 
-func mustSync(t *testing.T, s syncer) {
+func mustSync(t *testing.T, s *syncer) {
 	t.Helper()
 	if err := s.sync(t.Context()); err != nil {
 		t.Fatal(err)
