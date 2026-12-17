@@ -60,6 +60,21 @@ func TestPutSendsJSON(t *testing.T) {
 	}
 }
 
+func TestPostSendsNoBody(t *testing.T) {
+	client := newTestClient(t, func(_ http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		got := []string{r.Method, r.URL.RequestURI(), r.Header.Get("Authorization"), r.Header.Get("Content-Type"), string(body)}
+		want := []string{"POST", "/api/node/7/expire", "Bearer secret-token", "", ""}
+		if !slices.Equal(got, want) {
+			t.Errorf("request %q, want %q", got, want)
+		}
+	})
+
+	if err := client.Post(t.Context(), "node/7/expire"); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestRedirectsAreNotFollowed(t *testing.T) {
 	elsewhere := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Error("redirect followed")

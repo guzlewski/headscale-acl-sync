@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/guzlewski/headscale-acl-sync/internal/authentik"
+	"github.com/guzlewski/headscale-acl-sync/internal/discord"
 	"github.com/guzlewski/headscale-acl-sync/internal/headscale"
 )
 
@@ -41,14 +42,19 @@ func run(log *slog.Logger) error {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
 	log.Info("started", "authentik", cfg.authentikURL, "headscale", cfg.headscaleURL,
-		"prefix", cfg.prefix, "interval", cfg.interval, "dry_run", cfg.dryRun)
+		"prefix", cfg.prefix, "access_group", cfg.accessGroup, "discord", cfg.discordWebhookURL != "",
+		"interval", cfg.interval, "dry_run", cfg.dryRun)
 
-	s := syncer{
-		authentik: authentik.New(cfg.authentikURL, cfg.authentikToken),
-		headscale: headscale.New(cfg.headscaleURL, cfg.headscaleKey),
-		prefix:    cfg.prefix,
-		dryRun:    cfg.dryRun,
-		log:       log,
+	s := &syncer{
+		authentik:   authentik.New(cfg.authentikURL, cfg.authentikToken),
+		headscale:   headscale.New(cfg.headscaleURL, cfg.headscaleKey),
+		prefix:      cfg.prefix,
+		accessGroup: cfg.accessGroup,
+		dryRun:      cfg.dryRun,
+		log:         log,
+	}
+	if cfg.discordWebhookURL != "" {
+		s.notifier = discord.New(cfg.discordWebhookURL)
 	}
 	for {
 		syncOnce(context.Background(), s, heartbeatFile)
@@ -56,7 +62,7 @@ func run(log *slog.Logger) error {
 	}
 }
 
-func syncOnce(ctx context.Context, s syncer, heartbeat string) {
+func syncOnce(ctx context.Context, s *syncer, heartbeat string) {
 	if err := s.sync(ctx); err != nil {
 		s.log.Error("sync failed", "err", err)
 		return
