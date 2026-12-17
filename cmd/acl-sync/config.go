@@ -32,16 +32,16 @@ func loadConfig(getenv func(string) string) (config, error) {
 	var err error
 	var errs []error
 
-	if cfg.authentikURL, err = parseBaseURL(env("AUTHENTIK_URL", "http://authentik_server:9000")); err != nil {
+	if cfg.authentikURL, err = parseBaseURL(getenv("AUTHENTIK_URL")); err != nil {
 		errs = append(errs, fmt.Errorf("AUTHENTIK_URL: %w", err))
 	}
-	if cfg.headscaleURL, err = parseBaseURL(env("HEADSCALE_URL", "http://headscale:8080")); err != nil {
+	if cfg.headscaleURL, err = parseBaseURL(getenv("HEADSCALE_URL")); err != nil {
 		errs = append(errs, fmt.Errorf("HEADSCALE_URL: %w", err))
 	}
 	if cfg.authentikToken, err = readSecret(env("AUTHENTIK_TOKEN_FILE", "/run/secrets/acl_sync_authentik_token")); err != nil {
 		errs = append(errs, fmt.Errorf("AUTHENTIK_TOKEN_FILE: %w", err))
 	}
-	if cfg.headscaleKey, err = readSecret(env("HEADSCALE_API_KEY_FILE", "/run/secrets/acl_sync_headscale_key")); err != nil {
+	if cfg.headscaleKey, err = readSecret(env("HEADSCALE_API_KEY_FILE", "/run/secrets/acl_sync_headscale_api_key")); err != nil {
 		errs = append(errs, fmt.Errorf("HEADSCALE_API_KEY_FILE: %w", err))
 	}
 	if cfg.interval, err = parseInterval(getenv("SYNC_INTERVAL")); err != nil {
@@ -69,6 +69,9 @@ func parseInterval(raw string) (time.Duration, error) {
 }
 
 func parseBaseURL(raw string) (*url.URL, error) {
+	if raw == "" {
+		return nil, errors.New("is required")
+	}
 	u, err := url.Parse(raw)
 	switch {
 	case err != nil:

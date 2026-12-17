@@ -73,8 +73,8 @@ You need the following:
    ```sh
    dir=/srv/appdata/headscale_acl_sync/secrets
    sudo mkdir -p "$dir"
-   printf %s 'AUTHENTIK_TOKEN'   | sudo tee "$dir/authentik_token" >/dev/null
-   printf %s 'HEADSCALE_API_KEY' | sudo tee "$dir/headscale_key" >/dev/null
+   printf %s 'AUTHENTIK_TOKEN'   | sudo tee "$dir/acl_sync_authentik_token" >/dev/null
+   printf %s 'HEADSCALE_API_KEY' | sudo tee "$dir/acl_sync_headscale_api_key" >/dev/null
    sudo chown -R 65525:65525 "$dir"
    sudo chmod 0500 "$dir" && sudo chmod 0400 "$dir"/*
    ```
@@ -95,21 +95,33 @@ You need the following:
        cap_drop: [ALL]
        security_opt: ['no-new-privileges:true']
        environment:
+         AUTHENTIK_URL: http://authentik:9000
+         HEADSCALE_URL: http://headscale:8080
          DRY_RUN: 'true'
-       secrets: [acl_sync_authentik_token, acl_sync_headscale_key]
+       secrets: [acl_sync_authentik_token, acl_sync_headscale_api_key]
        networks: [internal_network]
        depends_on:
          headscale: {condition: service_healthy}
 
    secrets:
      acl_sync_authentik_token:
-       file: /srv/appdata/headscale_acl_sync/secrets/authentik_token
-     acl_sync_headscale_key:
-       file: /srv/appdata/headscale_acl_sync/secrets/headscale_key
+       file: /srv/appdata/headscale_acl_sync/secrets/acl_sync_authentik_token
+     acl_sync_headscale_api_key:
+       file: /srv/appdata/headscale_acl_sync/secrets/acl_sync_headscale_api_key
    ```
 
-   Replace `internal_network` with the network that reaches Authentik at `authentik_server:9000` and
-   Headscale at `headscale:8080`. If they use other addresses, set `AUTHENTIK_URL` and `HEADSCALE_URL`.
+   Replace `internal_network` with the network that reaches Authentik and Headscale, and set
+   `AUTHENTIK_URL` and `HEADSCALE_URL` to their addresses on that network.
+
+   Authentik rejects host names that contain an underscore, such as the container name
+   `authentik_server`, with `400 Bad Request`. To reach it as `authentik`, give its server container a
+   network alias:
+
+   ```yaml
+   networks:
+     internal_network:
+       aliases: [authentik]
+   ```
 
 2. Start the container in dry-run mode and watch its logs:
 
@@ -137,15 +149,15 @@ The command prints `healthy` after the first successful sync.
 ## Configuration
 
 All settings are environment variables. Credentials are read only from files, never from the
-environment. If a setting is invalid, the container stops with an error that names every invalid
-variable.
+environment. If settings are missing or invalid, the container stops with an error that names each of
+them.
 
 | Variable | Default | Description |
 |---|---|---|
-| `AUTHENTIK_URL` | `http://authentik_server:9000` | Authentik base URL, `http` or `https`. |
-| `HEADSCALE_URL` | `http://headscale:8080` | Headscale base URL, `http` or `https`. |
+| `AUTHENTIK_URL` | Required | Authentik base URL, `http` or `https`. |
+| `HEADSCALE_URL` | Required | Headscale base URL, `http` or `https`. |
 | `AUTHENTIK_TOKEN_FILE` | `/run/secrets/acl_sync_authentik_token` | File with the Authentik token. |
-| `HEADSCALE_API_KEY_FILE` | `/run/secrets/acl_sync_headscale_key` | File with the Headscale API key. |
+| `HEADSCALE_API_KEY_FILE` | `/run/secrets/acl_sync_headscale_api_key` | File with the Headscale API key. |
 | `GROUP_PREFIX` | `headscale-` | Prefix of the Authentik groups to sync, case-sensitive. |
 | `SYNC_INTERVAL` | `5m` | Time between syncs, at least `30s`. |
 | `DRY_RUN` | `false` | If `true`, logs the changes instead of writing them. |
@@ -195,10 +207,11 @@ headscale-acl-sync logs each change after it's written, or instead of writing it
 one line per changed group:
 
 ```text
-level=INFO msg="group changed" group=group:server from=[alice@example.com] to=[] dry_run=false
+level=INFO msg="group changed" group=group:server from=[alice@example.com] to=[]
 ```
 
-A sync that changes nothing logs nothing. A failed sync logs `msg="sync failed"` with the reason.
+In dry-run mode, each line ends with `dry_run=true`. A sync that changes nothing logs nothing. A failed
+sync logs `msg="sync failed"` with the reason.
 
 ## Health check
 

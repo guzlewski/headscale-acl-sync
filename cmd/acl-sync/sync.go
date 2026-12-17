@@ -48,7 +48,11 @@ func (s syncer) sync(ctx context.Context) error {
 		}
 	}
 	for _, change := range changes {
-		s.log.Info("group changed", "group", change.Group, "from", change.From, "to", change.To, "dry_run", s.dryRun)
+		attrs := []any{"group", change.Group, "from", change.From, "to", change.To}
+		if s.dryRun {
+			attrs = append(attrs, "dry_run", true)
+		}
+		s.log.Info("group changed", attrs...)
 	}
 	return nil
 }

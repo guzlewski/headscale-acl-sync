@@ -25,7 +25,7 @@ start() {
   local name=$1 token=$2; shift 2
   mkdir "$WORKDIR/$name"
   printf %s "$token" > "$WORKDIR/$name/acl_sync_authentik_token"
-  printf %s headscale-key > "$WORKDIR/$name/acl_sync_headscale_key"
+  printf %s headscale-key > "$WORKDIR/$name/acl_sync_headscale_api_key"
   docker run -d --name "$name" \
     --network host \
     --read-only \
@@ -77,9 +77,11 @@ pass "contains only the root-owned binary and CA certificates"
 if docker run --rm --entrypoint /bin/sh "$IMAGE" -c true >/dev/null 2>&1; then fail "image has a shell"; fi
 pass "has no shell"
 
-if output="$(docker run --rm "$IMAGE" 2>&1)"; then fail "started without secrets"; fi
-grep -qF "AUTHENTIK_TOKEN_FILE" <<< "$output" || fail "missing secrets: $output"
-pass "refuses to start without secrets"
+if output="$(docker run --rm "$IMAGE" 2>&1)"; then fail "started without configuration"; fi
+for want in "AUTHENTIK_URL: is required" "HEADSCALE_URL: is required" "AUTHENTIK_TOKEN_FILE"; do
+  grep -qF "$want" <<< "$output" || fail "missing configuration: $output"
+done
+pass "refuses to start without URLs and secrets"
 
 section "Sync against fake Authentik and Headscale APIs"
 
@@ -125,7 +127,7 @@ expected='// Managed by hand, except for the groups
 }'
 [ "$(cat "$WORKDIR/policy")" = "$expected" ] || fail "live: policy:"$'\n'"$(cat "$WORKDIR/policy")"
 pass "live: only the changed groups rewritten"
-expect_log "$NAME-live" 'msg="group changed" group=group:ops from=[] to=[carol@example.com] dry_run=false'
+expect_log "$NAME-live" 'msg="group changed" group=group:ops from=[] to=[carol@example.com]'
 docker stop -t 5 "$NAME-live" >/dev/null
 [ "$(docker inspect -f '{{.State.ExitCode}}' "$NAME-live")" = 143 ] || fail "live: did not stop on SIGTERM"
 pass "live: stops on SIGTERM"
