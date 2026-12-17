@@ -16,7 +16,7 @@ FROM scratch AS runtime
 COPY --link --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --link --from=build /out/acl-sync /acl-sync
 
-USER 65525:65525
+USER 65534:65534
 
 HEALTHCHECK --interval=1m --timeout=5s --start-period=2m --start-interval=2s \
     CMD ["/acl-sync", "healthcheck"]

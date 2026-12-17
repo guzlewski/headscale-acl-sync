@@ -62,8 +62,8 @@ writes() { cat "$WORKDIR/writes" 2>/dev/null || echo 0; }
 section "Image"
 
 config="$(docker image inspect --format '{{.Config.User}} {{json .Config.Entrypoint}} {{json .Config.Healthcheck.Test}}' "$IMAGE")"
-[ "$config" = '65525:65525 ["/acl-sync"] ["CMD","/acl-sync","healthcheck"]' ] || fail "image config: $config"
-pass "runs /acl-sync as 65525:65525 with a healthcheck"
+[ "$config" = '65534:65534 ["/acl-sync"] ["CMD","/acl-sync","healthcheck"]' ] || fail "image config: $config"
+pass "runs /acl-sync as 65534:65534 with a healthcheck"
 
 container="$(docker create "$IMAGE")"
 files="$(docker export "$container" | tar -tvf - | awk '$1 !~ /^d/ {print $1, $2, $6}')"
