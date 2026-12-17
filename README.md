@@ -68,14 +68,14 @@ You need the following:
    docker exec headscale headscale apikeys create --expiration 365d
    ```
 
-2. Store both secrets in files that the container user `65525` can read:
+2. Store both secrets in files that the container user `65534` can read:
 
    ```sh
    dir=/srv/appdata/headscale_acl_sync/secrets
    sudo mkdir -p "$dir"
    printf %s 'AUTHENTIK_TOKEN'   | sudo tee "$dir/acl_sync_authentik_token" >/dev/null
    printf %s 'HEADSCALE_API_KEY' | sudo tee "$dir/acl_sync_headscale_api_key" >/dev/null
-   sudo chown -R 65525:65525 "$dir"
+   sudo chown -R 65534:65534 "$dir"
    sudo chmod 0500 "$dir" && sudo chmod 0400 "$dir"/*
    ```
 
@@ -223,7 +223,7 @@ a tmpfs for each container that stays writable when the root filesystem is read-
 ## Security
 
 - The image is built `FROM scratch` and holds only a static binary owned by root and the CA certificates,
-  with no shell or package manager. It runs as the unprivileged user `65525:65525` and works with a
+  with no shell or package manager. It runs as the unprivileged user `65534:65534` and works with a
   read-only root filesystem, no capabilities, and `no-new-privileges`.
 - It opens no ports. Tokens are sent only to the configured URLs: redirects aren't followed, and URLs that
   contain credentials are rejected.
@@ -250,11 +250,11 @@ The image is published for `linux/amd64` and `linux/arm64` with the following ta
 - `ghcr.io/guzlewski/headscale-acl-sync:latest`: the latest release.
 - `ghcr.io/guzlewski/headscale-acl-sync:VERSION`: a specific release, for example `0.1.0`.
 
-Renovate keeps the dependencies up to date, including Go in `go.mod` and the builder image together. It
-merges updates other than major ones automatically, 3 days after their release, once CI passes. Every
-change to the image that's merged to `master` is released as the next patch version, with a GitHub
-release and both image tags. For a minor or major release, run the CI workflow manually and choose the
-part of the version to increase.
+Renovate keeps the dependencies up to date, including Go in `go.mod` and the builder image together. After CI
+passes, it merges updates other than major ones automatically, 3 days after their release, and security
+fixes without waiting. Every change to the image that's merged to `master` is released as the next patch
+version, with a GitHub release and both image tags. For a minor or major release, run the CI workflow
+manually and choose the part of the version to increase.
 
 ## Development
 
