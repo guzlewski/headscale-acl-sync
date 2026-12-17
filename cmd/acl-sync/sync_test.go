@@ -81,9 +81,9 @@ func TestSyncWritesAuthentikGroupsByTheirHeadscaleEmails(t *testing.T) {
 		t.Errorf("policy written %d times:\n%s\nwant:\n%s", headscale.writes, headscale.policy, want)
 	}
 	for _, line := range []string{
-		`msg="group changed" group=group:admin from=[] to=[alice@example.com] dry_run=false`,
-		`msg="group changed" group=group:empty from=[] to=[] dry_run=false`,
-		`msg="group changed" group=group:server from=[bob@example.com] to=[] dry_run=false`,
+		`msg="group changed" group=group:admin from=[] to=[alice@example.com]` + "\n",
+		`msg="group changed" group=group:empty from=[] to=[]` + "\n",
+		`msg="group changed" group=group:server from=[bob@example.com] to=[]` + "\n",
 	} {
 		if !strings.Contains(logs.String(), line) {
 			t.Errorf("logs lack %q:\n%s", line, logs)

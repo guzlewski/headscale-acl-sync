@@ -12,8 +12,10 @@ import (
 func testEnv(t *testing.T, overrides map[string]string) func(string) string {
 	t.Helper()
 	env := map[string]string{
+		"AUTHENTIK_URL":          "http://authentik:9000",
+		"HEADSCALE_URL":          "http://headscale:8080",
 		"AUTHENTIK_TOKEN_FILE":   writeFile(t, "authentik_token", "ak-token\n"),
-		"HEADSCALE_API_KEY_FILE": writeFile(t, "headscale_key", "hs-key"),
+		"HEADSCALE_API_KEY_FILE": writeFile(t, "headscale_api_key", "hs-key"),
 	}
 	maps.Copy(env, overrides)
 	return func(key string) string { return env[key] }
@@ -35,7 +37,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 	}
 
 	want := config{
-		authentikURL:   mustParseURL(t, "http://authentik_server:9000"),
+		authentikURL:   mustParseURL(t, "http://authentik:9000"),
 		headscaleURL:   mustParseURL(t, "http://headscale:8080"),
 		authentikToken: "ak-token",
 		headscaleKey:   "hs-key",
@@ -75,6 +77,8 @@ func TestLoadConfigFromTheEnvironment(t *testing.T) {
 
 func TestLoadConfigRejectsInvalidValues(t *testing.T) {
 	tests := []struct{ key, value, wantErr string }{
+		{"AUTHENTIK_URL", "", "AUTHENTIK_URL: is required"},
+		{"HEADSCALE_URL", "", "HEADSCALE_URL: is required"},
 		{"AUTHENTIK_URL", "ftp://auth", "must start with http:// or https://"},
 		{"AUTHENTIK_URL", "authentik:9000", "must start with http:// or https://"},
 		{"HEADSCALE_URL", "http://", "has no host"},
