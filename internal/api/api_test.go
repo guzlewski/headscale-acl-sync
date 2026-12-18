@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -45,33 +46,35 @@ func TestGetSendsTheTokenAndDecodesTheResponse(t *testing.T) {
 	}
 }
 
-func TestPutSendsJSON(t *testing.T) {
-	client := newTestClient(t, func(_ http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		got := []string{r.Method, r.URL.RequestURI(), r.Header.Get("Authorization"), r.Header.Get("Content-Type"), string(body)}
-		want := []string{"PUT", "/api/policy", "Bearer secret-token", "application/json", `{"q":"?"}`}
-		if !slices.Equal(got, want) {
-			t.Errorf("request %q, want %q", got, want)
-		}
-	})
-
-	if err := client.Put(t.Context(), "policy", map[string]string{"q": "?"}); err != nil {
-		t.Error(err)
+func TestSendWritesJSONOrNoBody(t *testing.T) {
+	tests := []struct {
+		name string
+		send func(*Client, context.Context) error
+		want []string
+	}{
+		{"put", func(c *Client, ctx context.Context) error { return c.Put(ctx, "policy", map[string]string{"q": "?"}) },
+			[]string{"PUT", "/api/policy", "Bearer secret-token", "application/json", `{"q":"?"}`}},
+		{"post", func(c *Client, ctx context.Context) error {
+			return c.Post(ctx, "key/expire", map[string]string{"id": "7"})
+		},
+			[]string{"POST", "/api/key/expire", "Bearer secret-token", "application/json", `{"id":"7"}`}},
+		{"post without a body", func(c *Client, ctx context.Context) error { return c.Post(ctx, "node/7/expire", nil) },
+			[]string{"POST", "/api/node/7/expire", "Bearer secret-token", "", ""}},
 	}
-}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := newTestClient(t, func(_ http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				got := []string{r.Method, r.URL.RequestURI(), r.Header.Get("Authorization"), r.Header.Get("Content-Type"), string(body)}
+				if !slices.Equal(got, tt.want) {
+					t.Errorf("request %q, want %q", got, tt.want)
+				}
+			})
 
-func TestPostSendsNoBody(t *testing.T) {
-	client := newTestClient(t, func(_ http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		got := []string{r.Method, r.URL.RequestURI(), r.Header.Get("Authorization"), r.Header.Get("Content-Type"), string(body)}
-		want := []string{"POST", "/api/node/7/expire", "Bearer secret-token", "", ""}
-		if !slices.Equal(got, want) {
-			t.Errorf("request %q, want %q", got, want)
-		}
-	})
-
-	if err := client.Post(t.Context(), "node/7/expire"); err != nil {
-		t.Error(err)
+			if err := tt.send(client, t.Context()); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }
 

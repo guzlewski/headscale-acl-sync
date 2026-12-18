@@ -4,30 +4,45 @@ headscale-acl-sync keeps the groups in a [Headscale](https://github.com/juanfont
 with [Authentik](https://goauthentik.io) groups, so you decide in Authentik who belongs to which ACL
 group. It's for self-hosted setups where users sign in to Headscale through Authentik.
 
-It manages only the members of groups. Your ACL rules, hosts, and tag owners stay as you write them, and
-it never creates or deletes Headscale users or devices. Two features are optional: it can
-[cut off users who lose access](#cut-off-users-who-lose-access) by expiring their devices, and
-[post to Discord](#get-notified-about-devices) when a device joins or expires.
+It rewrites only the policy's `groups` section and formats the rest of the policy, keeping your ACL
+rules, hosts, tag owners, and their comments. It never creates or deletes Headscale users, devices, or
+pre-auth keys. It also [cuts off users who lose access](#cut-off-users-who-lose-access) by expiring
+their devices and pre-auth keys.
 
 ## How it works
 
 Every Authentik group whose name starts with `headscale-` becomes a policy group: `headscale-admins`
-becomes `group:admins`. Its members are the active, direct members of the Authentik group, listed by the
-email that their Headscale user has. For example, if Alice and Bob are in the Authentik group
-`headscale-admins`, the policy gets the following group:
+becomes `group:admins`. Its members are the active, direct members of the Authentik group, listed by
+their provider ID: the ID that Headscale gives a user at their first sign-in, made of the OIDC issuer and
+the user's hashed ID in Authentik. headscale-acl-sync appends an `@` to each one, because Headscale
+requires it in a user reference, and adds a comment with the user's email in Authentik, or their
+username if they have no email.
+For example, if Alice and Bob are in the Authentik group `headscale-admins`, the policy gets the
+following group:
 
-```json
-"group:admins": ["alice@example.com", "bob@example.com"]
+```jsonc
+"group:admins": [
+	"https://auth.example.com/application/o/headscale/5f0c9a2e41d7b8c3a6e9f1d2b4c7a8e0f3d6b9c2a5e8f1d4b7c0a3e6f9d2b5c8@", // alice@example.com
+	"https://auth.example.com/application/o/headscale/a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccddeeff@", // bob@example.com
+],
 ```
 
-On each sync, headscale-acl-sync does the following:
+Headscale matches a provider ID before emails and names, and only Authentik can issue one. So nobody
+can take a member's place with an email or a username, and a new member gets their groups the moment
+they first sign in. The comments are only for reading: Headscale ignores them. After a user changes
+their email or username, the next sync updates their comments.
+
+headscale-acl-sync manages the policy's `groups` section as a whole. On each sync, it does the
+following:
 
 - It sets the members of every synced group.
-- It empties every other group in the policy, but keeps its key, so rules that use the group stay valid
-  and match nobody.
-- It adds groups that are missing after the last group in the policy.
-- It rewrites only the member lists that change. Comments and formatting in the rest of the policy stay
-  as they are, byte for byte. A policy without any groups yet is formatted as a whole, once.
+- It empties every other group in the section, but keeps its key, so rules that use the group stay
+  valid and match nobody.
+- It writes the groups sorted by name, each member on its own line. Anything else that you write inside
+  the section, such as comments, is replaced.
+- It formats the whole policy, with tabs and LF line breaks. Your rules, their order, and comments
+  outside the `groups` section stay.
+- If the policy has no `groups` section yet, it adds one as the first key.
 - It writes nothing when nothing changed.
 
 It syncs when it starts and then every 5 minutes by default.
@@ -37,13 +52,13 @@ It syncs when it starts and then every 5 minutes by default.
 You need the following:
 
 - Headscale 0.29.8 or later, with `policy.mode: database` and a policy already loaded.
-- Headscale users who sign in through Authentik (OIDC). Headscale stores a user's email only when
-  Authentik marks it as verified, or when `oidc.email_verified_required` is `false`.
-- An Authentik that marks an email as verified only when its owner proved it, so nobody can take over a
-  group member's place with their email. Check the following:
-  - Authentik is version 2025.10 or later. Earlier versions mark every email as verified.
-  - In **System > Settings**, **Allow users to change email** is off.
-  - Your enrollment flow verifies email addresses.
+- Authentik 2025.12 or later.
+- Headscale users who sign in through Authentik (OIDC), with the default **Subject mode** of the
+  Headscale provider in Authentik: **Based on the User's hashed ID**. headscale-acl-sync computes each
+  member's provider ID from it.
+- An Authentik group whose members may use the tailnet, such as `headscale`, with at least one member
+  who has signed in to Headscale. Otherwise every sync fails and changes nothing as soon as anyone has
+  signed in. See [Cut off users who lose access](#cut-off-users-who-lose-access).
 - Docker Compose, with Authentik and Headscale on a network that the new container can join.
 
 ## Set up
@@ -54,8 +69,8 @@ You need the following:
 2. Name the account `headscale-acl-sync`, turn off **Create group**, and finish. You don't need the
    password that Authentik shows.
 3. Go to **Directory > Roles** and create a role named `headscale-acl-sync`.
-4. On the role's **Permissions** tab, assign the global permissions **Can view group** and **Can view
-   user**.
+4. On the role's **Permissions** tab, assign the global permission **Can view group**. Authentik lists
+   each group's members with it.
 5. Go to **Directory > Users**, open `headscale-acl-sync`, and on its **Roles** tab click **Add to
    existing role** and select the role.
 6. Go to **Directory > Tokens and App passwords** and create a token for the user `headscale-acl-sync`,
@@ -67,7 +82,7 @@ You need the following:
 1. Create a Headscale API key:
 
    ```sh
-   docker exec headscale headscale apikeys create --expiration 365d
+   docker compose exec headscale headscale apikeys create --expiration 365d
    ```
 
 2. Store both secrets in files that the container user `65534` can read:
@@ -78,7 +93,7 @@ You need the following:
    printf %s 'AUTHENTIK_TOKEN'   | sudo tee "$dir/acl_sync_authentik_token" >/dev/null
    printf %s 'HEADSCALE_API_KEY' | sudo tee "$dir/acl_sync_headscale_api_key" >/dev/null
    sudo chown -R 65534:65534 "$dir"
-   sudo chmod 0500 "$dir" && sudo chmod 0400 "$dir"/*
+   sudo chmod 0400 "$dir"/* && sudo chmod 0500 "$dir"
    ```
 
    Replace `AUTHENTIK_TOKEN` with the Authentik token and `HEADSCALE_API_KEY` with the key from step 1.
@@ -99,11 +114,12 @@ You need the following:
        environment:
          AUTHENTIK_URL: http://authentik:9000
          HEADSCALE_URL: http://headscale:8080
+         OIDC_ISSUER: https://auth.example.com/application/o/headscale/
+         ACCESS_GROUP: headscale
          DRY_RUN: 'true'
        secrets: [acl_sync_authentik_token, acl_sync_headscale_api_key]
-       networks: [internal_network]
-       depends_on:
-         headscale: {condition: service_healthy}
+       networks: [NETWORK]
+       depends_on: [headscale]
 
    secrets:
      acl_sync_authentik_token:
@@ -112,32 +128,37 @@ You need the following:
        file: /srv/appdata/headscale_acl_sync/secrets/acl_sync_headscale_api_key
    ```
 
-   Replace `internal_network` with the network that reaches Authentik and Headscale, and set
-   `AUTHENTIK_URL` and `HEADSCALE_URL` to their addresses on that network.
-
-   Authentik rejects host names that contain an underscore, such as the container name
-   `authentik_server`, with `400 Bad Request`. To reach it as `authentik`, give its server container a
-   network alias:
+2. In the service, replace `NETWORK` with the network that reaches Authentik and Headscale, and set
+   `AUTHENTIK_URL` and `HEADSCALE_URL` to their addresses on that network. Set `OIDC_ISSUER` to the
+   `oidc.issuer` in Headscale's configuration, and `ACCESS_GROUP` to the group whose members may use the
+   tailnet.
+3. Optional: If Authentik's server container has an underscore in its name, such as `authentik_server`,
+   give it a network alias. Authentik rejects hostnames that contain an underscore with
+   `400 Bad Request`. To reach it as `authentik`, add the following to its service:
 
    ```yaml
    networks:
-     internal_network:
+     NETWORK:
        aliases: [authentik]
    ```
 
-2. Start the container in dry-run mode and watch its logs:
+4. Start the container in dry-run mode and watch its logs:
 
    ```sh
    docker compose up -d acl-sync && docker compose logs -f acl-sync
    ```
 
-   In dry-run mode, headscale-acl-sync only logs the changes that it would make, one line per group:
+   In dry-run mode, headscale-acl-sync only [logs](#logs) the changes that it would make. Check every
+   `node expired` and `pre-auth key expired` line: the first live sync disconnects each of those devices
+   and disables each of those keys, so add anyone who should keep access to the `ACCESS_GROUP` first.
+5. Optional: Back up the policy. The first live sync also formats the whole policy, which a dry run
+   doesn't show:
 
-   ```text
-   level=INFO msg="group changed" group=group:admins from=[] to=[alice@example.com] dry_run=true
+   ```sh
+   docker compose exec headscale headscale policy get > policy-backup.hujson
    ```
 
-3. If the changes are what you expect, remove `DRY_RUN` from `compose.yaml` and run
+6. If the changes are what you expect, remove `DRY_RUN` from `compose.yaml` and run
    `docker compose up -d acl-sync` again.
 
 To confirm that it works, check the container's health:
@@ -150,133 +171,62 @@ The command prints `healthy` after the first successful sync.
 
 ## Cut off users who lose access
 
-By default, a user who loses access in Authentik keeps their devices connected until each node key
-expires. To cut them off at the next sync, set `ACCESS_GROUP` to the Authentik group whose members may
-use the tailnet, such as `headscale`. headscale-acl-sync then expires every device of a user who isn't an
-active member of that group or one of its child groups. An expired device disconnects and has to sign in
-again.
+Headscale keeps a device connected until its node key expires, even after its user loses access in
+Authentik, and a pre-auth key lets a device join without signing in at all. So at each sync,
+headscale-acl-sync expires every device and every usable pre-auth key of a user who isn't an active
+member of the `ACCESS_GROUP` or one of its child groups. An expired device disconnects and has to sign
+in again, and an expired pre-auth key can't add devices.
 
-Expiry relies on the email requirements in [Before you begin](#before-you-begin): otherwise a removed
-user could change their email to a member's and keep their devices.
-
-To let only members of the group sign in, so that an expired device can't sign in again, bind the group
-to the Headscale application in Authentik:
+To let only members of the group sign in, so that an expired device can't sign in again through
+Authentik, bind the group to the Headscale application in Authentik:
 
 1. Go to **Applications > Applications** and open the Headscale application.
 2. On the **Policy / Group / User Bindings** tab, click **Bind existing policy / group / user**.
 3. On the **Group** tab, select the group and click **Create**.
 
-To turn it on, do the following:
-
-1. In `compose.yaml`, add `ACCESS_GROUP: headscale` and `DRY_RUN: 'true'` to the service's
-   `environment`.
-2. Start the service and follow its logs:
-
-   ```sh
-   docker compose up -d acl-sync && docker compose logs -f acl-sync
-   ```
-
-   Each device that would be expired gets one line:
-
-   ```text
-   level=INFO msg="node expired" node=bob-phone owner=bob@example.com dry_run=true
-   ```
-
-3. If only the expected devices are listed, remove `DRY_RUN` and run `docker compose up -d acl-sync`
-   again.
-
-The following devices are never expired:
+The following devices and pre-auth keys are never expired:
 
 - Tagged devices, such as subnet routers and exit nodes: they belong to their tags, not to the user who
   added them.
-- Devices of users that you created with `headscale users create`.
+- Pre-auth keys with tags: the devices that they add are tagged too.
+- Devices and pre-auth keys of users that you created with `headscale users create`.
 
-Tagged devices keep their access after their owner loses it, so list only admins in the policy's
-`tagOwners`: a tag owner can tag their own devices with `tailscale up --advertise-tags`.
+Tagged devices and tagged pre-auth keys keep their access after their owner loses it, so list only
+admins in the policy's `tagOwners`, and give tagged pre-auth keys only to admins: a tag owner can tag
+their own devices with `tailscale up --advertise-tags`. In `tagOwners`
+and the rest of the policy that you write, refer to people only through synced groups, never by email or
+username: Headscale rejects a policy in which an email or username matches more than one user, and
+users can often change their own username.
 
-If several Headscale users share an email, in any letter case, their devices are expired even if the
-email belongs to a member, so a second account can't keep its devices through a member's email. The
-group sync logs a warning about the shared email.
+Before it changes anything, each sync checks that at least one Headscale user who signed in through
+OIDC is a member of the group. If no such user is a member, or if the group or Headscale's devices,
+users, or pre-auth keys can't be read, the sync fails and changes nothing: no device or pre-auth key is
+expired and the policy isn't written. So an empty group, a group name that doesn't exist, a wrong
+`OIDC_ISSUER`, or an Authentik token that can't see users or groups can't cut off everybody or empty
+every group. The check needs someone to have signed in, so until then a wrong `OIDC_ISSUER` isn't
+caught. If you set `ACCESS_GROUP` to the wrong group that exists, the check can't tell either. In both
+cases, check the dry run's logs.
 
-If you change a member's email in Authentik, their devices are expired until they sign in again,
-because Headscale updates a user's email only when they sign in.
-
-If the group doesn't exist, or none of its active members has an email, the sync fails, the container
-turns unhealthy, and nothing is expired, so a typo can't cut off everybody. The groups are still synced.
-To give a user access again, add them to the group. They sign in again on each device.
-
-## Get notified about devices
-
-headscale-acl-sync can post to a Discord channel when a device joins the tailnet, and when it expires a
-device:
-
-```text
-Device bob-phone of bob@example.com joined the tailnet.
-Device old-laptop of carol@example.com expired: not in the Authentik group headscale.
-```
-
-To set it up, do the following:
-
-1. In Discord, go to **Server Settings > Integrations > Webhooks**, click **New Webhook**, choose the
-   channel, and click **Copy Webhook URL**.
-2. Store the URL with the other secrets:
-
-   ```sh
-   file=/srv/appdata/headscale_acl_sync/secrets/acl_sync_discord_webhook_url
-   printf %s 'WEBHOOK_URL' | sudo tee "$file" >/dev/null
-   sudo chown 65534:65534 "$file" && sudo chmod 0400 "$file"
-   ```
-
-   Replace `WEBHOOK_URL` with the URL from step 1.
-
-3. In `compose.yaml`, add the variable and the secret to the service, and keep its other variables and
-   secrets:
-
-   ```yaml
-   services:
-     acl-sync:
-       environment:
-         DISCORD_WEBHOOK_URL_FILE: /run/secrets/acl_sync_discord_webhook_url
-       secrets:
-         - acl_sync_authentik_token
-         - acl_sync_headscale_api_key
-         - acl_sync_discord_webhook_url
-
-   secrets:
-     acl_sync_discord_webhook_url:
-       file: /srv/appdata/headscale_acl_sync/secrets/acl_sync_discord_webhook_url
-   ```
-
-4. Run `docker compose up -d acl-sync`.
-
-Keep the following in mind:
-
-- A device is announced at the next sync after it joins: within 5 minutes with the default interval.
-- The first sync after the container starts only records the devices, so devices that join while it's
-  stopped aren't announced.
-- If posting fails, headscale-acl-sync logs a warning and posts up to the last 100 lines again at the
-  next sync, so a message whose reply got lost can appear twice. A failed post doesn't fail the sync or
-  the health check, so check the logs if messages stop arriving.
-- A message that doesn't fit Discord's limit ends with `... and N more, see the logs`.
-- In dry-run mode, joined devices are announced, but devices that would be expired aren't.
+To give a user access again, add them to the group. They sign in again on each device, and need new
+pre-auth keys: expired ones stay expired.
 
 ## Configuration
 
 All settings are environment variables. Credentials are read only from files, never from the
-environment. If settings are missing or invalid, the container stops with an error that names each of
+environment. If settings are missing or invalid, the container exits with an error that names each of
 them.
 
 | Variable | Default | Description |
 |---|---|---|
 | `AUTHENTIK_URL` | Required | Authentik base URL, `http` or `https`. |
 | `HEADSCALE_URL` | Required | Headscale base URL, `http` or `https`. |
+| `OIDC_ISSUER` | Required | The `oidc.issuer` in Headscale's configuration, such as `https://auth.example.com/application/o/headscale/`. |
 | `AUTHENTIK_TOKEN_FILE` | `/run/secrets/acl_sync_authentik_token` | File with the Authentik token. |
 | `HEADSCALE_API_KEY_FILE` | `/run/secrets/acl_sync_headscale_api_key` | File with the Headscale API key. |
 | `GROUP_PREFIX` | `headscale-` | Prefix of the Authentik groups to sync, case-sensitive. |
-| `ACCESS_GROUP` | None | Authentik group whose members, and those of its child groups, keep their devices. Other users' devices are expired. |
-| `DISCORD_WEBHOOK_URL_FILE` | None | File with a Discord webhook URL. If set, joined and expired devices are posted to Discord. |
+| `ACCESS_GROUP` | Required | Authentik group whose members, and those of its child groups, keep their devices. Other users' devices and pre-auth keys are expired. Once anyone has signed in to Headscale, at least one member must have, or the sync fails. |
 | `SYNC_INTERVAL` | `5m` | Time between syncs, at least `30s`. |
-| `DRY_RUN` | `false` | If `true`, logs the changes instead of writing them or expiring devices. |
+| `DRY_RUN` | `false` | If `true`, logs the changes instead of writing them or expiring devices and pre-auth keys. |
 
 ## Behavior
 
@@ -284,65 +234,81 @@ The following table shows how changes in Authentik reach the policy at the next 
 
 | In Authentik | In the policy |
 |---|---|
-| Group `headscale-X` has members | `group:X` lists the Headscale emails of its active, direct members. |
-| Group `headscale-X` has no members | `group:X` is `[]`, so rules that use it match nobody. |
-| A user is removed from `headscale-X` | The user's email is removed from `group:X`. |
-| A user is deactivated or deleted | The user's email is removed from every group. |
-| Group `headscale-X` is deleted or renamed | `group:X` is emptied. |
+| A user is removed from `headscale-X` | The user is removed from `group:X`. |
+| A user is deactivated or deleted | The user is removed from every group. |
+| Group `headscale-X` is deleted, renamed, or has no members | `group:X` is `[]`, so rules that use it match nobody. |
 | A user is only in a child group of `headscale-X` | The user is left out: only direct members count. |
-| A member has never signed in to Headscale | The member is left out until their first sign-in creates their Headscale user. |
-| Several Headscale users share an email, in any letter case | The email is left out, with a warning, so a lookalike account can't take a member's place. |
-| A group name has characters other than letters, digits, `.`, `_`, or `-` after the prefix | The group is skipped, with a warning. |
+| A group name has characters other than ASCII letters, digits, `.`, `_`, or `-` after the prefix | The group is skipped, with a warning. |
 | A group is named `headscale`, without the `-` | The group isn't synced, so you can use it as a parent group or as the `ACCESS_GROUP`, for example to restrict sign-ins. |
 
-Emails are compared without regard to letter case and written as Headscale stores them.
-
-A failed sync is retried at the next interval. The group sync and device expiry run independently, so a
-failure in one doesn't stop the other:
+A failed sync is retried at the next interval. A sync that keeps failing turns the container
+[unhealthy](#health-check), even if only one of its parts fails. Devices and pre-auth keys are still
+expired when the group sync fails, and the groups are still synced when a device or pre-auth key can't
+be expired:
 
 | Failure | Result |
 |---|---|
+| Authentik's groups or Headscale's devices, users, or pre-auth keys can't be read, the `ACCESS_GROUP` doesn't exist, or no Headscale user is a member of it | The sync fails, and nothing changes. |
 | Headscale has no policy loaded | The sync fails. |
-| A policy group isn't a list of strings, or the `groups` key is spelled in another letter case | The sync fails. |
+| The `groups` key appears twice, or is spelled another way that Headscale reads as `groups`, such as `Groups` or `group_s` | The sync fails. |
 | Headscale rejects the new policy | The sync fails, and the previous policy stays active. |
-| Headscale can't expire a device | The sync fails, and the other devices are still expired. |
-| Authentik or Headscale is unreachable, or a credential is invalid or expired | The sync fails, and the container turns unhealthy. |
+| Headscale can't expire a device or pre-auth key | The sync fails, and the others are still expired. |
+| Authentik or Headscale is unreachable, or a credential is invalid or expired | The sync fails, and nothing changes. |
 
-### Limitations
-
-- Without an [access group](#cut-off-users-who-lose-access), removing a user from every group doesn't
-  disconnect their devices, and rules for `autogroup:member` still apply to them.
-- Headscale can't reject a write that is based on an outdated read, so if you edit the policy between
-  headscale-acl-sync reading and writing it, your edit is lost. To keep that window short, it reads the
-  policy last, right before writing it.
+Headscale can't reject a write that is based on an outdated read, so if you edit the policy between
+headscale-acl-sync reading and writing it, your edit is lost. To keep that window short, it reads the
+policy last, right before writing it.
 
 ## Logs
 
 headscale-acl-sync logs each change after it's written, or instead of writing it in dry-run mode, with
-one line per changed group:
+one line per changed group. A list with more than one member is quoted:
 
 ```text
-level=INFO msg="group changed" group=group:server from=[alice@example.com] to=[]
+time=2026-12-18T10:00:00.000Z level=INFO msg="group changed" group=group:ops from=[alice@example.com] to="[alice@example.com bob@example.com]"
+time=2026-12-18T10:00:00.000Z level=INFO msg="group changed" group=group:server from=[alice@example.com] to=[]
 ```
 
-With `ACCESS_GROUP` or `DISCORD_WEBHOOK_URL_FILE` set, it also logs each device that joins, and each
-device that it expires. Logs call devices nodes, as Headscale does:
+Logs name users as the policy's comments do: a removed user by the comment that they had. Rewrites that
+change no members, such as updated comments or formatting, aren't logged.
+
+It also logs each device and pre-auth key that it expires. Logs call devices nodes, as Headscale does,
+and name a pre-auth key by its ID, as `headscale preauthkeys list` shows it:
 
 ```text
-level=INFO msg="node joined" node=bob-phone owner=bob@example.com
-level=INFO msg="node expired" node=bob-phone owner=bob@example.com
+time=2026-12-18T10:00:00.000Z level=INFO msg="node expired" node=bob-phone owner=bob@example.com
+time=2026-12-18T10:00:00.000Z level=INFO msg="pre-auth key expired" key=7 owner=bob@example.com
 ```
 
-In dry-run mode, each changed group and expired device ends with `dry_run=true`. A sync that changes
-nothing logs nothing. A failed sync logs `msg="sync failed"` with the reason, and a failed post to
-Discord logs `level=WARN msg="notification failed"`.
+In dry-run mode, each changed group, expired device, and expired pre-auth key ends with `dry_run=true`.
+A sync that changes nothing logs only warnings about skipped groups:
+
+```text
+time=2026-12-18T10:00:00.000Z level=WARN msg="skipping Authentik group: invalid policy group name after the prefix" group=headscale-a/b
+```
+
+A failed sync logs `msg="sync failed"` with the reason:
+
+```text
+time=2026-12-18T10:00:00.000Z level=ERROR msg="sync failed" err="refusing to sync: no Headscale user is a member of access group \"headscale\" (is OIDC_ISSUER Headscale's oidc.issuer?)"
+```
 
 ## Health check
 
-After each successful sync, headscale-acl-sync updates the file `/dev/shm/acl-sync.healthy`. `/dev/shm` is
-a tmpfs for each container that stays writable when the root filesystem is read-only. The image's
-`HEALTHCHECK` runs `acl-sync healthcheck`, which reports healthy while the last successful sync is at most
-3 intervals old: 15 minutes with the default interval.
+After each successful sync, headscale-acl-sync updates the file `/dev/shm/acl-sync.healthy`. A sync
+counts as successful only if every part of it succeeds: the access check, expiring devices and pre-auth
+keys, and the group sync. The image's `HEALTHCHECK` runs `acl-sync healthcheck` every minute, and the
+check passes while the last successful sync is at most 3 intervals old.
+
+Docker reports the container's health as follows:
+
+- `starting` until the first successful sync, which normally takes a few seconds.
+- `healthy` from then on, while the check passes.
+- `unhealthy` after 3 failed checks in a row. That's about 2 to 3 minutes after the last successful sync
+  becomes older than 3 intervals: about 18 minutes with the default interval. If no sync succeeds after
+  the container starts, it turns `unhealthy` about 5 minutes after it starts, whatever the interval.
+
+Docker doesn't restart an unhealthy container. The status shows you that the logs need a look.
 
 ## Security
 
@@ -351,16 +317,15 @@ a tmpfs for each container that stays writable when the root filesystem is read-
   read-only root filesystem, no capabilities, and `no-new-privileges`.
 - It opens no ports. Tokens are sent only to the configured URLs: redirects aren't followed, and URLs that
   contain credentials are rejected.
-- Responses are limited to 16 MiB. Requests to Authentik and Headscale time out after 30 seconds, and
-  posts to Discord after 10.
-- Group names are validated before they're written, and the policy is edited as a parsed document, never
-  as text. Group membership and activity are checked on Authentik's results too, not only through its
-  query filters.
-- The Discord webhook URL is a secret, because anyone who has it can post to the channel. It's read only
-  from a file, must point to Discord over HTTPS, and never appears in the logs. Messages are posted as a
-  code block with mentions turned off, so device names can't ping anyone or add links.
-- The base image and GitHub Actions are pinned by digest, and Go modules by `go.sum`. CI runs
-  `govulncheck` on every change and every week.
+- Responses are limited to 16 MiB, and requests time out after 30 seconds.
+- A comment that contains anything other than ASCII letters, digits, spaces, and `@._+-` is written as a quoted
+  string with escapes, so a line break in an email or username can't end the comment and add policy.
+- Group names are validated before they're written, and every group name and member is written as an
+  escaped JSON string. A group that Authentik sends without its member list makes the sync fail,
+  rather than counting as empty.
+- The Go build image, the Dockerfile frontend, and the BuildKit image are pinned by digest, GitHub
+  Actions by commit SHA, the buildx, golangci-lint, and govulncheck versions by tag, and Go modules by
+  `go.sum`. CI runs `govulncheck` on every change and every week.
 
 ## Maintenance
 
@@ -378,8 +343,9 @@ The image is published for `linux/amd64` and `linux/arm64` with the following ta
 - `ghcr.io/guzlewski/headscale-acl-sync:latest`: the latest release.
 - `ghcr.io/guzlewski/headscale-acl-sync:VERSION`: a specific release, for example `0.1.0`.
 
-Every image has a build provenance attestation that records the commit and workflow it was built from.
-To read it, run the following command:
+Every image carries BuildKit build provenance that records the commit and workflow it was built from.
+The provenance isn't signed, so it shows how an image was built but doesn't prove it. To read it, run
+the following command:
 
 ```sh
 docker buildx imagetools inspect ghcr.io/guzlewski/headscale-acl-sync:latest --format '{{json .Provenance}}'
@@ -393,20 +359,21 @@ manually and choose the part of the version to increase.
 
 ## Development
 
-The repository has the following layout:
+[ARCHITECTURE.md](ARCHITECTURE.md) explains how a sync works, why the code is built this way, and which
+trade-offs are deliberate. The repository has the following layout:
 
 ```text
 cmd/acl-sync         entry point, configuration, health check, and the sync itself
 internal/api         JSON client with a bearer token, no redirects, and size limits
 internal/authentik   reads group members from the Authentik API
-internal/discord     posts messages to a Discord webhook
-internal/headscale   reads users, devices, and the policy from the Headscale API, writes the policy, and
-                     expires devices
-internal/policy      sets the groups of a HuJSON policy, keeping its layout
-tests/               smoke tests that run the image hardened against fake APIs
+internal/headscale   reads devices, users, pre-auth keys, and the policy from the Headscale API,
+                     writes the policy, and expires devices and pre-auth keys
+internal/policy      sets the groups of a HuJSON policy and formats it, keeping its comments
+tests/               smoke tests that run the hardened image against fake APIs
 ```
 
-To test your changes, run the following commands. The smoke tests need Docker and Python 3.
+To test your changes, run the following commands. The smoke tests need Docker on Linux, because they use
+host networking, and Python 3.
 
 ```sh
 go test -race ./...
