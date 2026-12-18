@@ -55,7 +55,7 @@ func TestSyncOnceTouchesTheHeartbeatOnlyAfterASuccessfulSync(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			heartbeat := filepath.Join(t.TempDir(), "heartbeat")
-			s, _ := newTestSyncer(fakeAuthentik{}, &fakeHeadscale{policy: tt.policy}, false)
+			s, _ := newTestSyncer(&fakeAuthentik{}, &fakeHeadscale{policy: tt.policy})
 
 			syncOnce(t.Context(), s, heartbeat)
 

@@ -1,4 +1,5 @@
-// Acl-sync keeps the groups of a Headscale policy in sync with Authentik groups.
+// Command acl-sync syncs Headscale policy groups from Authentik groups, and expires the devices and
+// pre-auth keys of users outside the access group.
 package main
 
 import (
@@ -11,7 +12,6 @@ import (
 	"time"
 
 	"github.com/guzlewski/headscale-acl-sync/internal/authentik"
-	"github.com/guzlewski/headscale-acl-sync/internal/discord"
 	"github.com/guzlewski/headscale-acl-sync/internal/headscale"
 )
 
@@ -41,20 +41,17 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
-	log.Info("started", "authentik", cfg.authentikURL, "headscale", cfg.headscaleURL,
-		"prefix", cfg.prefix, "access_group", cfg.accessGroup, "discord", cfg.discordWebhookURL != "",
-		"interval", cfg.interval, "dry_run", cfg.dryRun)
+	log.Info("started", "authentik", cfg.authentikURL, "headscale", cfg.headscaleURL, "oidc_issuer", cfg.issuer,
+		"prefix", cfg.prefix, "access_group", cfg.accessGroup, "interval", cfg.interval, "dry_run", cfg.dryRun)
 
 	s := &syncer{
 		authentik:   authentik.New(cfg.authentikURL, cfg.authentikToken),
 		headscale:   headscale.New(cfg.headscaleURL, cfg.headscaleKey),
+		issuer:      cfg.issuer,
 		prefix:      cfg.prefix,
 		accessGroup: cfg.accessGroup,
 		dryRun:      cfg.dryRun,
 		log:         log,
-	}
-	if cfg.discordWebhookURL != "" {
-		s.notifier = discord.New(cfg.discordWebhookURL)
 	}
 	for {
 		syncOnce(context.Background(), s, heartbeatFile)
@@ -75,7 +72,7 @@ func syncOnce(ctx context.Context, s *syncer, heartbeat string) {
 func healthcheck(path string, getenv func(string) string) error {
 	interval, err := parseInterval(getenv("SYNC_INTERVAL"))
 	if err != nil {
-		return err
+		return fmt.Errorf("SYNC_INTERVAL: %w", err)
 	}
 	info, err := os.Stat(path)
 	if errors.Is(err, fs.ErrNotExist) {

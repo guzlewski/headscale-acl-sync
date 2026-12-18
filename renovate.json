@@ -8,6 +8,15 @@
   "vulnerabilityAlerts": {
     "automerge": true
   },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Update the BuildKit image that builds the release images",
+      "managerFilePatterns": ["/^\\.github/workflows/ci\\.yml$/"],
+      "matchStrings": ["image=(?<depName>moby/buildkit):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]+)"],
+      "datasourceTemplate": "docker"
+    }
+  ],
   "packageRules": [
     {
       "matchUpdateTypes": ["minor", "patch", "pin", "pinDigest", "digest"],
@@ -18,6 +27,11 @@
       "description": "Update Go in go.mod and the builder image together",
       "matchPackageNames": ["go", "docker.io/library/golang"],
       "groupName": "Go"
+    },
+    {
+      "description": "Bump the go directive in go.mod, which Renovate otherwise leaves alone as a minimum version",
+      "matchDatasources": ["golang-version"],
+      "rangeStrategy": "bump"
     }
   ]
 }

@@ -2,9 +2,9 @@
 package authentik
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"maps"
 	"net/url"
 	"slices"
 	"strconv"
@@ -21,73 +21,73 @@ func New(baseURL *url.URL, token string) *Client {
 	return &Client{api.New(baseURL.JoinPath("api/v3"), token)}
 }
 
-type group struct {
+// Group holds its direct members, read in one query with the group, so the list can't shift while it's
+// read, as a paginated list of users can.
+type Group struct {
 	PK      string   `json:"pk"`
 	Name    string   `json:"name"`
-	Parent  string   `json:"parent"` // Authentik 2025.10; later versions allow several parents
 	Parents []string `json:"parents"`
+	Users   []User   `json:"users_obj"`
 }
 
-type user struct {
-	Email    string   `json:"email"`
-	IsActive bool     `json:"is_active"`
-	GroupPKs []string `json:"groups"`
+type User struct {
+	Member
+	IsActive bool `json:"is_active"`
 }
 
-// GroupMembers checks the query filters again on the results: Authentik ignores unknown query
-// parameters, so a renamed filter would otherwise put every user into every group.
-func (c *Client) GroupMembers(ctx context.Context, prefix string) (map[string][]string, error) {
-	groups, err := c.groups(ctx)
-	if err != nil {
-		return nil, err
-	}
-	members := map[string][]string{}
+// Member is an active user. UID is the default subject of their OIDC tokens.
+type Member struct {
+	UID      string `json:"uid"`
+	Username string `json:"username"`
+	Email    string `json:"email"`
+}
+
+// GroupMembers picks the groups whose names start with prefix, case-sensitively, and keys their members
+// by the rest of the name.
+func GroupMembers(groups []Group, prefix string) map[string][]Member {
+	members := map[string][]Member{}
 	for _, g := range groups {
-		if !strings.HasPrefix(g.Name, prefix) {
-			continue
-		}
-		if members[g.Name], err = c.members(ctx, g); err != nil {
-			return nil, err
+		if suffix, ok := strings.CutPrefix(g.Name, prefix); ok {
+			members[suffix] = activeMembers(g)
 		}
 	}
-	return members, nil
+	return members
 }
 
 // MembersWithSubgroups counts members of child groups, as Authentik's group bindings do. Unlike
 // GroupMembers, it fails for a missing group: its caller acts on everyone who isn't a member.
-func (c *Client) MembersWithSubgroups(ctx context.Context, name string) ([]string, error) {
-	groups, err := c.groups(ctx)
-	if err != nil {
-		return nil, err
-	}
+func MembersWithSubgroups(groups []Group, name string) ([]Member, error) {
 	tree := subtree(groups, name)
 	if tree == nil {
 		return nil, fmt.Errorf("group %q not found in Authentik", name)
 	}
-	var emails []string
+	var all []Member
 	for _, g := range tree {
-		members, err := c.members(ctx, g)
-		if err != nil {
-			return nil, err
-		}
-		emails = append(emails, members...)
+		all = append(all, activeMembers(g)...)
 	}
-	slices.Sort(emails)
-	return slices.Compact(emails), nil
+	slices.SortFunc(all, func(a, b Member) int { return cmp.Compare(a.UID, b.UID) })
+	return slices.Compact(all), nil
 }
 
-func subtree(groups []group, name string) []group {
-	children := map[string][]group{}
-	var tree []group
+func activeMembers(g Group) []Member {
+	members := []Member{}
+	for _, u := range g.Users {
+		if u.IsActive {
+			members = append(members, u.Member)
+		}
+	}
+	return members
+}
+
+func subtree(groups []Group, name string) []Group {
+	children := map[string][]Group{}
+	var tree []Group
 	for _, g := range groups {
 		for _, parent := range g.Parents {
 			children[parent] = append(children[parent], g)
 		}
-		if g.Parent != "" {
-			children[g.Parent] = append(children[g.Parent], g)
-		}
 		if g.Name == name {
-			tree = []group{g}
+			tree = []Group{g}
 		}
 	}
 	if tree == nil {
@@ -105,47 +105,40 @@ func subtree(groups []group, name string) []group {
 	return tree
 }
 
-func (c *Client) groups(ctx context.Context) ([]group, error) {
-	return list[group](ctx, c.api, "core/groups/", url.Values{"include_users": {"false"}})
-}
-
-func (c *Client) members(ctx context.Context, g group) ([]string, error) {
-	users, err := list[user](ctx, c.api, "core/users/", url.Values{
-		"groups_by_name": {g.Name},
-		"is_active":      {"true"},
-	})
-	if err != nil {
-		return nil, err
-	}
-	emails := []string{}
-	for _, u := range users {
-		if u.IsActive && u.Email != "" && slices.Contains(u.GroupPKs, g.PK) {
-			emails = append(emails, u.Email)
-		}
-	}
-	return emails, nil
-}
-
-func list[T any](ctx context.Context, client *api.Client, path string, filters url.Values) ([]T, error) {
-	query := url.Values{"page_size": {strconv.Itoa(pageSize)}}
-	maps.Copy(query, filters)
-	var all []T
+func (c *Client) Groups(ctx context.Context) ([]Group, error) {
+	query := url.Values{"include_users": {"true"}, "page_size": {strconv.Itoa(pageSize)}}
+	var all []Group
+	count := 0
 	for page := 1; page != 0; {
 		query.Set("page", strconv.Itoa(page))
 		var resp struct {
-			Results    []T `json:"results"`
+			Results    []Group `json:"results"`
 			Pagination struct {
-				Next int `json:"next"`
+				Next  int `json:"next"`
+				Count int `json:"count"`
 			} `json:"pagination"`
 		}
-		if err := client.Get(ctx, path, query, &resp); err != nil {
+		if err := c.api.Get(ctx, "core/groups/", query, &resp); err != nil {
 			return nil, err
 		}
 		all = append(all, resp.Results...)
+		if page == 1 {
+			count = resp.Pagination.Count
+		}
 		if next := resp.Pagination.Next; next != 0 && next <= page {
-			return nil, fmt.Errorf("%s: page %d points back to page %d", path, page, next)
+			return nil, fmt.Errorf("core/groups/: page %d points back to page %d", page, next)
 		}
 		page = resp.Pagination.Next
+	}
+	// A group removed between two pages moves an unread group onto a page that was already read.
+	if len(all) != count {
+		return nil, fmt.Errorf("core/groups/: read %d of %d groups, the list changed while it was read", len(all), count)
+	}
+	// Without its members, a group would look empty and cut off everyone in it.
+	for _, g := range all {
+		if g.Users == nil {
+			return nil, fmt.Errorf("core/groups/: group %q came without its members", g.Name)
+		}
 	}
 	return all, nil
 }

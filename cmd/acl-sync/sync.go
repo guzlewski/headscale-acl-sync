@@ -1,66 +1,65 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
-	"slices"
-	"strings"
 
+	"github.com/guzlewski/headscale-acl-sync/internal/authentik"
 	"github.com/guzlewski/headscale-acl-sync/internal/headscale"
 	"github.com/guzlewski/headscale-acl-sync/internal/policy"
 )
 
 type authentikAPI interface {
-	GroupMembers(ctx context.Context, prefix string) (map[string][]string, error)
-	MembersWithSubgroups(ctx context.Context, name string) ([]string, error)
+	Groups(ctx context.Context) ([]authentik.Group, error)
 }
 
 type headscaleAPI interface {
-	UserEmails(ctx context.Context) ([]string, error)
 	Policy(ctx context.Context) (string, error)
 	SetPolicy(ctx context.Context, policy string) error
 	Nodes(ctx context.Context) ([]headscale.Node, error)
+	Users(ctx context.Context) ([]headscale.User, error)
 	ExpireNode(ctx context.Context, id uint64) error
-}
-
-type notifier interface {
-	Notify(ctx context.Context, lines []string) error
+	PreAuthKeys(ctx context.Context) ([]headscale.PreAuthKey, error)
+	ExpirePreAuthKey(ctx context.Context, id uint64) error
 }
 
 type syncer struct {
 	authentik   authentikAPI
 	headscale   headscaleAPI
-	notifier    notifier
+	issuer      string
 	prefix      string
 	accessGroup string
 	dryRun      bool
 	log         *slog.Logger
-	seen        map[uint64]bool
-	unsent      []string
 }
 
-// Cutting off access mustn't depend on the policy, so syncNodes runs even when syncGroups fails.
+// Whatever makes the access group untrustworthy, such as a wrong OIDC_ISSUER or a token that can't see
+// users, would both cut off everybody and empty every group, so neither job runs then. Otherwise they
+// run independently: cutting off access mustn't depend on the policy.
 func (s *syncer) sync(ctx context.Context) error {
-	return errors.Join(s.syncGroups(ctx), s.syncNodes(ctx))
+	snap, err := s.read(ctx)
+	if err != nil {
+		return fmt.Errorf("refusing to sync: %w", err)
+	}
+	return errors.Join(s.cutOff(ctx, snap), s.syncGroups(ctx, snap.groups))
 }
 
 // syncGroups reads the policy last, right before writing it: Headscale cannot reject a write based
 // on a stale read.
-func (s *syncer) syncGroups(ctx context.Context) error {
-	wanted, err := s.wantedGroups(ctx)
-	if err != nil {
-		return err
-	}
+func (s *syncer) syncGroups(ctx context.Context, groups []authentik.Group) error {
 	current, err := s.headscale.Policy(ctx)
 	if err != nil {
 		return err
 	}
-	updated, changes, err := policy.SetGroups(current, wanted)
+	wanted, comments := s.policyGroups(authentik.GroupMembers(groups, s.prefix))
+	updated, changes, err := policy.SetGroups(current, wanted, comments)
 	if err != nil {
 		return err
 	}
-	if len(changes) > 0 && !s.dryRun {
+	if updated != current && !s.dryRun {
 		if err := s.headscale.SetPolicy(ctx, updated); err != nil {
 			return err
 		}
@@ -78,58 +77,29 @@ func (s *syncer) logChange(msg string, attrs ...any) {
 	s.log.Info(msg, attrs...)
 }
 
-func (s *syncer) wantedGroups(ctx context.Context) (map[string][]string, error) {
-	emails, err := s.headscale.UserEmails(ctx)
-	if err != nil {
-		return nil, err
-	}
-	known, ambiguous := indexEmails(emails)
-	for _, email := range ambiguous {
-		s.log.Warn("skipping email shared by several Headscale users", "email", email)
-	}
-	groups, err := s.authentik.GroupMembers(ctx, s.prefix)
-	if err != nil {
-		return nil, err
-	}
-	wanted := map[string][]string{}
-	for name, members := range groups {
-		suffix := strings.TrimPrefix(name, s.prefix)
+// policyGroups lists members by provider ID, which Headscale matches before emails and names. Only
+// Authentik can issue one, so nobody can take a member's place, even before the member's first sign-in.
+func (s *syncer) policyGroups(groups map[string][]authentik.Member) (map[string][]string, map[string]string) {
+	wanted, comments := map[string][]string{}, map[string]string{}
+	for suffix, members := range groups {
 		if !policy.ValidGroupName(suffix) {
-			s.log.Warn("skipping Authentik group: after the prefix only letters, digits, '.', '_' and '-' are allowed", "group", name)
+			s.log.Warn("skipping Authentik group: invalid policy group name after the prefix", "group", s.prefix+suffix)
 			continue
 		}
-		wanted["group:"+suffix] = headscaleEmails(members, known)
+		refs := []string{}
+		for _, m := range members {
+			// Headscale requires an "@" in a user reference and strips it before matching.
+			ref := s.providerID(m) + "@"
+			refs = append(refs, ref)
+			comments[ref] = cmp.Or(m.Email, m.Username)
+		}
+		wanted["group:"+suffix] = refs
 	}
-	return wanted, nil
+	return wanted, comments
 }
 
-// indexEmails leaves out emails that several Headscale users share in any case: anyone can create
-// a Headscale user with a lookalike email such as Alice@example.com.
-func indexEmails(emails []string) (known map[string]string, ambiguous []string) {
-	known = map[string]string{}
-	users := map[string]int{}
-	for _, email := range emails {
-		key := strings.ToLower(email)
-		known[key] = email
-		users[key]++
-	}
-	for key, count := range users {
-		if count > 1 {
-			ambiguous = append(ambiguous, key)
-			delete(known, key)
-		}
-	}
-	slices.Sort(ambiguous)
-	return known, ambiguous
-}
-
-func headscaleEmails(members []string, known map[string]string) []string {
-	emails := []string{}
-	for _, member := range members {
-		if email, ok := known[strings.ToLower(member)]; ok {
-			emails = append(emails, email)
-		}
-	}
-	slices.Sort(emails)
-	return slices.Compact(emails)
+// providerID is the ID that Headscale gives the member at their first sign-in, as long as the
+// Authentik provider keeps its default subject mode, the hashed user ID.
+func (s *syncer) providerID(m authentik.Member) string {
+	return s.issuer + "/" + m.UID
 }

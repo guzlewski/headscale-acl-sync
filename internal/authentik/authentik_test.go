@@ -16,38 +16,45 @@ import (
 
 const testToken = "authentik-token"
 
-type fakeUser struct {
-	email  string
-	active bool
+func member(username string) Member {
+	return Member{UID: username + "-uid", Username: username, Email: username + "@example.com"}
 }
 
-// Two results per page, so lists span several pages.
-type fakeAuthentik struct {
-	groups        map[string][]fakeUser
-	parents       map[string][]string
-	singleParent  bool // the parent field of Authentik 2025.10
-	ignoreFilters bool
+func active(username string) User   { return User{Member: member(username), IsActive: true} }
+func inactive(username string) User { return User{Member: member(username)} }
+
+func group(name string, users ...User) Group {
+	return Group{PK: "pk-" + name, Name: name, Parents: []string{}, Users: append([]User{}, users...)}
 }
+
+func child(g Group, parents ...string) Group {
+	for _, parent := range parents {
+		g.Parents = append(g.Parents, "pk-"+parent)
+	}
+	return g
+}
+
+// fakeAuthentik serves the groups two per page, so the list spans several pages, and sends their
+// members only when asked to, as Authentik does with include_users.
+type fakeAuthentik map[string]Group
 
 func (f fakeAuthentik) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("Authorization") != "Bearer "+testToken {
 		http.Error(w, "invalid token", http.StatusUnauthorized)
 		return
 	}
-	query := r.URL.Query()
-	var results []any
-	switch r.URL.Path {
-	case "/api/v3/core/groups/":
-		for _, name := range slices.Sorted(maps.Keys(f.groups)) {
-			results = append(results, f.group(name))
-		}
-	case "/api/v3/core/users/":
-		for _, u := range f.users(query) {
-			results = append(results, map[string]any{"email": u.email, "is_active": u.active, "groups": f.memberships(u.email)})
-		}
-	default:
+	if r.URL.Path != "/api/v3/core/groups/" {
 		http.NotFound(w, r)
 		return
+	}
+	query := r.URL.Query()
+	var results []Group
+	for _, name := range slices.Sorted(maps.Keys(f)) {
+		g := f[name]
+		if query.Get("include_users") != "true" {
+			g.Users = nil
+		}
+		results = append(results, g)
 	}
 	page, _ := strconv.Atoi(query.Get("page"))
 	start := min((page-1)*2, len(results))
@@ -57,47 +64,7 @@ func (f fakeAuthentik) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		next = page + 1
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"results": results[start:end], "pagination": map[string]any{"next": next}})
-}
-
-func (f fakeAuthentik) group(name string) map[string]any {
-	g := map[string]any{"pk": "pk-" + name, "name": name}
-	var parents []string
-	for _, parent := range f.parents[name] {
-		parents = append(parents, "pk-"+parent)
-	}
-	switch {
-	case !f.singleParent:
-		g["parents"] = parents
-	case len(parents) > 0:
-		g["parent"] = parents[0]
-	default:
-		g["parent"] = nil
-	}
-	return g
-}
-
-func (f fakeAuthentik) users(query url.Values) []fakeUser {
-	if f.ignoreFilters {
-		var all []fakeUser
-		for _, name := range slices.Sorted(maps.Keys(f.groups)) {
-			all = append(all, f.groups[name]...)
-		}
-		return all
-	}
-	return slices.DeleteFunc(slices.Clone(f.groups[query.Get("groups_by_name")]), func(u fakeUser) bool {
-		return !u.active && query.Get("is_active") == "true"
-	})
-}
-
-func (f fakeAuthentik) memberships(email string) []string {
-	pks := []string{}
-	for name, members := range f.groups {
-		if slices.ContainsFunc(members, func(u fakeUser) bool { return u.email == email }) {
-			pks = append(pks, "pk-"+name)
-		}
-	}
-	return pks
+	_ = json.NewEncoder(w).Encode(map[string]any{"results": results[start:end], "pagination": map[string]any{"next": next, "count": len(results)}})
 }
 
 func newTestClient(t *testing.T, handler http.Handler, token string) *Client {
@@ -111,151 +78,153 @@ func newTestClient(t *testing.T, handler http.Handler, token string) *Client {
 	return New(base, token)
 }
 
-func TestGroupMembers(t *testing.T) {
-	var many []fakeUser
-	var manyEmails []string
-	for i := range 5 {
-		many = append(many, fakeUser{fmt.Sprintf("user%d@example.com", i), true})
-		manyEmails = append(manyEmails, fmt.Sprintf("user%d@example.com", i))
+func TestGroupsReadsEveryPageWithTheMembers(t *testing.T) {
+	fake := fakeAuthentik{}
+	for _, g := range []Group{
+		group("a", active("alice"), inactive("bob")),
+		child(group("b"), "a"),
+		group("c", active("carol")),
+		group("d"),
+		group("e", active("erin")),
+	} {
+		fake[g.Name] = g
 	}
-	groups := map[string][]fakeUser{
-		"headscale-admin": {
-			{"alice@example.com", true},
-			{"bob@example.com", false}, // inactive
-		},
-		"headscale-empty": nil,
-		"headscale-many":  many, // three pages
-		"headscale":       {{"carol@example.com", true}},
-		"HEADSCALE-upper": {{"carol@example.com", true}},
-		"staff-headscale": {{"carol@example.com", true}},
-	}
-	want := map[string][]string{
-		"headscale-admin": {"alice@example.com"},
-		"headscale-empty": {},
-		"headscale-many":  manyEmails,
-	}
+	client := newTestClient(t, fake, testToken)
 
-	for _, ignoreFilters := range []bool{false, true} {
-		t.Run(fmt.Sprintf("ignoreFilters=%v", ignoreFilters), func(t *testing.T) {
-			client := newTestClient(t, fakeAuthentik{groups: groups, ignoreFilters: ignoreFilters}, testToken)
+	got, err := client.Groups(t.Context())
 
-			got, err := client.GroupMembers(t.Context(), "headscale-")
-
-			if err != nil || !reflect.DeepEqual(got, want) {
-				t.Errorf("GroupMembers() = %v, %v; want %v", got, err, want)
-			}
-		})
+	if want := slices.Collect(maps.Values(fake)); err != nil || !reflect.DeepEqual(sortedByName(got), sortedByName(want)) {
+		t.Errorf("Groups() = %v, %v; want %v", got, err, want)
 	}
 }
 
-func TestGroupMembersFailsOnAnInvalidToken(t *testing.T) {
+func sortedByName(groups []Group) []Group {
+	return slices.SortedFunc(slices.Values(groups), func(a, b Group) int { return strings.Compare(a.Name, b.Name) })
+}
+
+func TestGroupsFailsOnAnInvalidToken(t *testing.T) {
 	client := newTestClient(t, fakeAuthentik{}, "wrong")
 
-	_, err := client.GroupMembers(t.Context(), "headscale-")
+	_, err := client.Groups(t.Context())
 
 	if err == nil || !strings.Contains(err.Error(), "401 Unauthorized") {
 		t.Errorf("error %v, want 401", err)
 	}
 }
 
-func TestListRejectsPaginationLoops(t *testing.T) {
-	client := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"results": [], "pagination": {"next": 1}}`))
+func TestGroupsRejectPaginationLoops(t *testing.T) {
+	for name, next := range map[string]map[string]int{
+		"to itself":          {"1": 1},
+		"to an earlier page": {"1": 2, "2": 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			requests := 0
+			client := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests++; requests > 10 {
+					http.Error(w, "the client keeps paging", http.StatusLoopDetected)
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"results": [], "pagination": {"next": %d}}`, next[r.URL.Query().Get("page")])
+			}), testToken)
+
+			_, err := client.Groups(t.Context())
+
+			if err == nil || !strings.Contains(err.Error(), "points back to page 1") {
+				t.Errorf("error %v, want a pagination loop error", err)
+			}
+		})
+	}
+}
+
+func TestGroupsFailsWhenTheListChangesWhileItIsRead(t *testing.T) {
+	fake := fakeAuthentik{"a": group("a"), "b": group("b"), "c": group("c")}
+	client := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fake.ServeHTTP(w, r)
+		if r.URL.Query().Get("page") == "1" {
+			delete(fake, "a")
+		}
 	}), testToken)
 
-	_, err := client.GroupMembers(t.Context(), "headscale-")
-
-	if err == nil || !strings.Contains(err.Error(), "points back to page 1") {
-		t.Errorf("error %v, want a pagination loop error", err)
+	if got, err := client.Groups(t.Context()); err == nil || !strings.Contains(err.Error(), "read 2 of 3 groups") {
+		t.Errorf("Groups() = %v, %v; want the change detected", got, err)
 	}
 }
 
-func TestMembersWithSubgroupsIncludesTheGroupsBelow(t *testing.T) {
-	groups := map[string][]fakeUser{
-		"Headscale":        {{"alice@example.com", true}},
-		"headscale":        {{"bob@example.com", true}, {"carol@example.com", false}},
-		"headscale-admins": {{"dave@example.com", true}, {"bob@example.com", true}},
-		"headscale-ops":    {{"erin@example.com", true}, {"", true}},
-		"other":            {{"frank@example.com", true}},
-	}
-	parents := map[string][]string{
-		"headscale-admins": {"headscale"},
-		"headscale-ops":    {"headscale-admins"},
-		"other":            {"Headscale"},
-	}
-	want := []string{"bob@example.com", "dave@example.com", "erin@example.com"}
-	for _, ignoreFilters := range []bool{false, true} {
-		for _, singleParent := range []bool{false, true} {
-			t.Run(fmt.Sprintf("ignoreFilters=%v,singleParent=%v", ignoreFilters, singleParent), func(t *testing.T) {
-				fake := fakeAuthentik{groups: groups, parents: parents, singleParent: singleParent, ignoreFilters: ignoreFilters}
-				client := newTestClient(t, fake, testToken)
+// Authentik could stop sending members by default or rename the parameter; every group would then look
+// empty.
+func TestGroupsFailsWhenAGroupComesWithoutItsMembers(t *testing.T) {
+	fake := fakeAuthentik{"headscale": group("headscale", active("alice"))}
+	client := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.URL.RawQuery = strings.ReplaceAll(r.URL.RawQuery, "include_users=true", "")
+		fake.ServeHTTP(w, r)
+	}), testToken)
 
-				got, err := client.MembersWithSubgroups(t.Context(), "headscale")
-
-				if err != nil || !slices.Equal(got, want) {
-					t.Errorf("MembersWithSubgroups() = %v, %v; want %v", got, err, want)
-				}
-			})
-		}
+	if _, err := client.Groups(t.Context()); err == nil || !strings.Contains(err.Error(), `group "headscale" came without its members`) {
+		t.Errorf("error %v, want the missing members reported", err)
 	}
 }
 
-func TestMembersWithSubgroupsFollowsSeveralParentsAndStopsAtCycles(t *testing.T) {
-	groups := map[string][]fakeUser{
-		"headscale": {{"alice@example.com", true}},
-		"a":         {{"bob@example.com", true}},
-		"b":         {{"carol@example.com", true}},
-		"outside":   {{"dave@example.com", true}},
+func TestGroupMembers(t *testing.T) {
+	groups := []Group{
+		group("headscale-admin", active("alice"), inactive("bob")),
+		group("headscale-empty"),
+		group("headscale", active("carol")),
+		group("HEADSCALE-upper", active("carol")),
+		group("staff-headscale-x", active("carol")),
 	}
-	parents := map[string][]string{
-		"a":         {"outside", "headscale"},
-		"b":         {"a"},
-		"headscale": {"b"},
+
+	got := GroupMembers(groups, "headscale-")
+
+	if want := map[string][]Member{"admin": {member("alice")}, "empty": {}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("GroupMembers() = %v, want %v", got, want)
 	}
-	client := newTestClient(t, fakeAuthentik{groups: groups, parents: parents}, testToken)
+}
 
-	got, err := client.MembersWithSubgroups(t.Context(), "headscale")
+func TestMembersWithSubgroupsIncludesTheActiveMembersOfTheGroupsBelow(t *testing.T) {
+	groups := []Group{
+		group("Headscale", active("alice")),
+		group("headscale", active("bob"), inactive("carol")),
+		child(group("headscale-admins", active("dave"), active("bob")), "headscale"),
+		child(group("headscale-ops", active("erin")), "headscale-admins"),
+		child(group("other", active("frank")), "Headscale"),
+	}
 
-	if want := []string{"alice@example.com", "bob@example.com", "carol@example.com"}; err != nil || !slices.Equal(got, want) {
+	got, err := MembersWithSubgroups(groups, "headscale")
+
+	if want := []Member{member("bob"), member("dave"), member("erin")}; err != nil || !slices.Equal(got, want) {
 		t.Errorf("MembersWithSubgroups() = %v, %v; want %v", got, err, want)
 	}
 }
 
-func TestMembersWithSubgroupsFailsForAMissingGroup(t *testing.T) {
-	client := newTestClient(t, fakeAuthentik{groups: map[string][]fakeUser{"headscale-admin": nil}}, testToken)
-
-	_, err := client.MembersWithSubgroups(t.Context(), "headscale")
-
-	if err == nil || !strings.Contains(err.Error(), `group "headscale" not found in Authentik`) {
-		t.Errorf("error %v, want the group not found", err)
+func TestMembersWithSubgroupsFollowsSeveralParentsAndStopsAtCycles(t *testing.T) {
+	groups := []Group{
+		child(group("headscale", active("alice")), "b"),
+		child(group("a", active("bob")), "outside", "headscale"),
+		child(group("b", active("carol")), "a"),
+		group("outside", active("dave")),
 	}
-}
 
-func TestMembersWithSubgroupsFailsWhenASubgroupCantBeRead(t *testing.T) {
-	fake := fakeAuthentik{
-		groups:  map[string][]fakeUser{"headscale": {{"alice@example.com", true}}, "headscale-ops": {{"bob@example.com", true}}},
-		parents: map[string][]string{"headscale-ops": {"headscale"}},
-	}
-	client := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("groups_by_name") == "headscale-ops" {
-			http.Error(w, "database unavailable", http.StatusInternalServerError)
-			return
-		}
-		fake.ServeHTTP(w, r)
-	}), testToken)
+	got, err := MembersWithSubgroups(groups, "headscale")
 
-	if got, err := client.MembersWithSubgroups(t.Context(), "headscale"); err == nil || !strings.Contains(err.Error(), "500") {
-		t.Errorf("MembersWithSubgroups() = %v, %v; want the failure", got, err)
+	if want := []Member{member("alice"), member("bob"), member("carol")}; err != nil || !slices.Equal(got, want) {
+		t.Errorf("MembersWithSubgroups() = %v, %v; want %v", got, err, want)
 	}
 }
 
 func TestMembersWithSubgroupsMatchesTheGroupNameExactly(t *testing.T) {
-	groups := map[string][]fakeUser{"Headscale": {{"alice@example.com", true}}, "headscale": {{"bob@example.com", true}}}
-	client := newTestClient(t, fakeAuthentik{groups: groups}, testToken)
+	groups := []Group{group("Headscale", active("alice")), group("headscale", active("bob"))}
 
-	for name, want := range map[string]string{"Headscale": "alice@example.com", "headscale": "bob@example.com"} {
-		if got, err := client.MembersWithSubgroups(t.Context(), name); err != nil || !slices.Equal(got, []string{want}) {
-			t.Errorf("MembersWithSubgroups(%q) = %v, %v; want [%s]", name, got, err, want)
+	for name, want := range map[string]string{"Headscale": "alice", "headscale": "bob"} {
+		if got, err := MembersWithSubgroups(groups, name); err != nil || !slices.Equal(got, []Member{member(want)}) {
+			t.Errorf("MembersWithSubgroups(%q) = %v, %v; want %s", name, got, err, want)
 		}
+	}
+}
+
+func TestMembersWithSubgroupsFailsForAMissingGroup(t *testing.T) {
+	_, err := MembersWithSubgroups([]Group{group("headscale-admin")}, "headscale")
+
+	if err == nil || !strings.Contains(err.Error(), `group "headscale" not found in Authentik`) {
+		t.Errorf("error %v, want the group not found", err)
 	}
 }

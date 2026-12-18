@@ -40,16 +40,24 @@ func (c *Client) Get(ctx context.Context, path string, query url.Values, out any
 	return c.do(ctx, http.MethodGet, path, query, nil, out)
 }
 
-func (c *Client) Post(ctx context.Context, path string) error {
-	return c.do(ctx, http.MethodPost, path, nil, nil, nil)
+// Post sends body as JSON, or no body when it's nil.
+func (c *Client) Post(ctx context.Context, path string, body any) error {
+	return c.send(ctx, http.MethodPost, path, body)
 }
 
 func (c *Client) Put(ctx context.Context, path string, body any) error {
+	return c.send(ctx, http.MethodPut, path, body)
+}
+
+func (c *Client) send(ctx context.Context, method, path string, body any) error {
+	if body == nil {
+		return c.do(ctx, method, path, nil, nil, nil)
+	}
 	b, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}
-	return c.do(ctx, http.MethodPut, path, nil, bytes.NewReader(b), nil)
+	return c.do(ctx, method, path, nil, bytes.NewReader(b), nil)
 }
 
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body io.Reader, out any) error {
