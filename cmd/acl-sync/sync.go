@@ -44,17 +44,17 @@ func (s *syncer) sync(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("refusing to sync: %w", err)
 	}
-	return errors.Join(s.cutOff(ctx, snap), s.syncGroups(ctx, snap.groups))
+	return errors.Join(s.cutOff(ctx, snap), s.syncGroups(ctx, snap))
 }
 
 // syncGroups reads the policy last, right before writing it: Headscale cannot reject a write based
 // on a stale read.
-func (s *syncer) syncGroups(ctx context.Context, groups []authentik.Group) error {
+func (s *syncer) syncGroups(ctx context.Context, snap snapshot) error {
 	current, err := s.headscale.Policy(ctx)
 	if err != nil {
 		return err
 	}
-	wanted, comments := s.policyGroups(authentik.GroupMembers(groups, s.prefix))
+	wanted, comments := s.policyGroups(authentik.GroupMembers(snap.groups, s.prefix), snap.allowed)
 	updated, changes, err := policy.SetGroups(current, wanted, comments)
 	if err != nil {
 		return err
@@ -79,7 +79,8 @@ func (s *syncer) logChange(msg string, attrs ...any) {
 
 // policyGroups lists members by provider ID, which Headscale matches before emails and names. Only
 // Authentik can issue one, so nobody can take a member's place, even before the member's first sign-in.
-func (s *syncer) policyGroups(groups map[string][]authentik.Member) (map[string][]string, map[string]string) {
+// Members outside the access group are left out, so one who signs in again lands in no group.
+func (s *syncer) policyGroups(groups map[string][]authentik.Member, allowed map[string]bool) (map[string][]string, map[string]string) {
 	wanted, comments := map[string][]string{}, map[string]string{}
 	for suffix, members := range groups {
 		if !policy.ValidGroupName(suffix) {
@@ -89,7 +90,12 @@ func (s *syncer) policyGroups(groups map[string][]authentik.Member) (map[string]
 		refs := []string{}
 		for _, m := range members {
 			// Headscale requires an "@" in a user reference and strips it before matching.
-			ref := s.providerID(m) + "@"
+			id := s.providerID(m)
+			if !allowed[id] {
+				s.log.Warn("skipping Authentik group member: not in the access group", "group", s.prefix+suffix, "member", cmp.Or(m.Email, m.Username))
+				continue
+			}
+			ref := id + "@"
 			refs = append(refs, ref)
 			comments[ref] = cmp.Or(m.Email, m.Username)
 		}

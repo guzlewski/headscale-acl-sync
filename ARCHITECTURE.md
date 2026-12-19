@@ -23,7 +23,8 @@ and opens no ports.
 - One container per Headscale instance, next to Authentik and Headscale on a Docker network. One
   replica; no coordination between instances is implemented or needed.
 - Self-hosted scale: tens of users, tens of groups, tens to hundreds of nodes and keys. One sync every
-  `SYNC_INTERVAL` (default 5 minutes, minimum 30 seconds), strictly sequential, no goroutines.
+  `SYNC_INTERVAL` (default 5 minutes, minimum 30 seconds), every 30 seconds until the first one succeeds,
+  strictly sequential, no goroutines.
 - Trusted upstreams: Authentik and Headscale are the operator's own services. Their responses are
   bounded (size, time) and sanity-checked, but not treated as hostile.
 - Hardened runtime: `FROM scratch`, user `65534:65534`, read-only root filesystem, no capabilities,
@@ -54,7 +55,8 @@ in-memory fakes; each has one production implementation, deliberately.
 ## 4. One sync, step by step
 
 `run` loads the configuration, logs it (without secrets), then loops forever:
-`syncOnce(context.Background(), …)`, then `time.Sleep(interval)`. SIGTERM uses Go's default
+`syncOnce(context.Background(), …)`, then `time.Sleep(wait(…))`: `SYNC_INTERVAL`, or 30 seconds
+until the first sync has succeeded. SIGTERM uses Go's default
 behaviour (immediate exit, code 143); there is no signal handling by design.
 
 `syncer.sync` runs:
@@ -100,6 +102,9 @@ behaviour (immediate exit, code 143); there is no signal handling by design.
   `ACCESS_GROUP` or a parent group.
 - Members: **active, direct** members only (child groups don't count for policy groups, unlike the
   access group).
+  A member who isn't in the access group (`snapshot.allowed`, subgroups included) is left out, so a user
+  who signs in again where sign-in isn't restricted lands in no group. Each one is logged with the warning
+  `skipping Authentik group member: not in the access group group=<full name> member=<label>`.
 
 ### Member references
 
@@ -124,7 +129,7 @@ changes.
   - root not an object → error;
   - more than one `groups` key → error (Headscale might read the other one);
   - a key that Headscale would also read as `groups` but spelled differently → `the policy has the key
-    %q; rename it to "groups"`. Headscale matches top-level keys like `encoding/json/v2`'s
+    %q; rename it to "groups"`. Headscale matches top-level keys like go-json-experiment's
     case-insensitive mode: `strings.EqualFold` after dropping `-` and `_` (`keyDelimiters`).
 - Missing `groups` key → inserted as the first key.
 - The whole section is regenerated. Every group already in the section but not wanted is kept with
@@ -201,8 +206,8 @@ of section 4:
 
 - `GET core/groups/?include_users=true&page_size=100&page=N` →
   `results[]: {pk, name, parents[], users_obj[]: {uid, username, email, is_active, …}}`. `users_obj` holds
-  the direct members, loaded with the page in one prefetch query, so a member list can't shift while it's
-  read. It isn't filtered by the token's user permissions. Only active users count.
+  the direct members, and member lists aren't paginated. It isn't filtered by the token's user
+  permissions. Only active users count.
 - Pagination (groups only): `pagination.next` (0 = last page) and `pagination.count`. A `next` that
   doesn't increase is an error (loop). After the last page, the number of groups must equal page 1's
   `count`, otherwise the list changed while it was read and the read fails.
@@ -232,25 +237,29 @@ of section 4:
     invalidate the policy; one that matches several users makes `SetPolicy` reject the policy;
   - group names are case-sensitive (exact map lookups; only the `group:` prefix is validated);
   - top-level keys are matched case-insensitively with `json.MatchCaseInsensitiveNames`, which in
-    `encoding/json/v2` (checked in the Go 1.27.5 source, `v2/fold.go`) also ignores `-` and `_`;
+    `github.com/go-json-experiment/json` (imported by `hscontrol/policy/v2/types.go`, whose folding
+    rule matches `encoding/json/v2` in Go 1.27.5, `v2/fold.go`) also ignores `-` and `_`;
   - OIDC users have `provider = "oidc"`; tagged nodes are reported with the tagged-devices user;
   - the REST gateway uses default protojson names (camelCase); `ExpirePreAuthKey` takes only `id`,
     sets the expiration to now, doesn't touch nodes, and doesn't fail for an already-expired key; a
     pre-auth key is rejected when its expiration is non-nil and before now.
-- **Authentik `version-2025.12`** (`core/api/groups.py`, `api/pagination.py`, `rbac/filters.py`,
+- **Authentik `version-2025.12`, and `version-2026.11` by a later review** (`core/api/groups.py`, `api/pagination.py`, `rbac/filters.py`,
   `core/models.py`, `tenants/models.py`): group names are unique; `parents` is always serialized;
   `users_obj` (`PartialUserSerializer`: pk, username, name, is_active, last_login, email, attributes,
-  uid) is the group's direct members from one prefetch, sent when `include_users` is true (its default),
+  uid) is the group's direct members, sent when `include_users` is true (its default),
   null otherwise; groups are ordered by name; the page size is capped by the tenant's
   `pagination_max_page_size` (default 100); without the global view permission and with no object
   permissions the list answers 403; with object permissions on some groups only, it returns a partial
-  list.
+  list. With the default subject mode, the ID token's `sub` is the user's `uid`
+  (`providers/oauth2/id_token.py` in 2026.11).
 
 ### Assumptions not verified
 
-- Authentik's default subject mode ("Based on the User's hashed ID") makes `sub` equal the user's `uid`.
 - Whether the gateway writes an unset field as absent or `null`; the client treats both alike.
-- What Headscale does with an in-memory policy when the SSH check in `SetPolicy` rejects it.
+- A review of `hscontrol/grpcv1.go` in v0.29.8 found that `SetPolicy` applies the policy in memory
+  before it verifies SSH rules. If that check fails, nothing is stored, but the new policy may stay live
+  until the next reload or restart, so "the previous policy stays active" may not hold for that one
+  path. Policy `tests` are evaluated before the write, and a failing one rejects it.
 - With object permissions on some groups only, a child group of the access group that the token can't
   see leaves its members out; the trust check catches that only if no member left in has signed in.
   Member lists themselves are complete, because `users_obj` isn't filtered by user permissions.
@@ -262,7 +271,7 @@ validation behind it:
 
 - Every invalid setting is reported at once (`errors.Join`), logged as `invalid configuration: …`, and
   the process exits 1. Secrets come only from files, never from the environment.
-- URLs must be `http` or `https` with a host and no user info. URL errors never repeat the value
+- URLs must be `http` or `https` with a host, no user info, no query and no fragment (a query would be logged; in the issuer it could never match). URL errors never repeat the value
   (`parseBaseURL`): a rejected URL may hold credentials, and the user-info check runs before the others.
 - `OIDC_ISSUER` follows the same URL rules and loses its trailing slash, as Headscale's provider IDs do.
 - A secret file must exist and be non-empty after trimming whitespace.
@@ -284,7 +293,8 @@ timing. The mechanism:
 
 `log/slog` text handler on stderr. The README's [Logs](README.md#logs) section shows the lines users
 read. Their messages and keys are an interface: the README and the smoke tests match them. Not shown
-there: `started` with the non-secret configuration, `invalid configuration: …` before exit 1, and
+there: `started` with the commit the image was built from (`revision`, empty without the `REVISION` build
+arg) and the non-secret configuration, `invalid configuration: …` before exit 1, and
 `writing heartbeat err=…`.
 
 ## 12. Security model and invariants
@@ -361,7 +371,8 @@ Must hold; each is covered by a test.
 ## 15. Build, CI and release
 
 - **Dockerfile:** cross-compiles on `$BUILDPLATFORM` with a digest-pinned `golang:*-alpine` image,
-  `CGO_ENABLED=0`, `-trimpath -buildvcs=false -ldflags='-s -w -buildid='`, `go mod verify`; runtime
+  `CGO_ENABLED=0`, `-trimpath -buildvcs=false -ldflags="-s -w -buildid= -X main.revision=$REVISION"`,
+  `go mod verify`; runtime
   stage `FROM scratch` with the CA bundle, `USER 65534:65534`, `HEALTHCHECK`, `ENTRYPOINT ["/acl-sync"]`.
   `.dockerignore` is an allowlist (`go.mod`, `go.sum`, `cmd`, `internal`, minus tests and testdata).
 - **CI (`.github/workflows/ci.yml`):** `test` (race), `lint` (golangci-lint, `go mod tidy -diff`,

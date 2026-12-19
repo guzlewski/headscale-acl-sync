@@ -51,7 +51,7 @@ func oidcUser(username string) headscale.User {
 }
 
 // fakeAuthentik serves the prefix groups, keyed by the name without the prefix (headscale- unless set),
-// and the access group.
+// and the access group, which holds all their members unless access is set.
 type fakeAuthentik struct {
 	prefix string
 	groups map[string][]authentik.Member
@@ -60,7 +60,13 @@ type fakeAuthentik struct {
 }
 
 func (f *fakeAuthentik) Groups(context.Context) ([]authentik.Group, error) {
-	groups := []authentik.Group{fakeGroup("headscale", f.access)}
+	access := f.access
+	if access == nil {
+		for _, members := range f.groups {
+			access = append(access, members...)
+		}
+	}
+	groups := []authentik.Group{fakeGroup("headscale", access)}
 	for suffix, members := range f.groups {
 		groups = append(groups, fakeGroup(cmp.Or(f.prefix, "headscale-")+suffix, members))
 	}

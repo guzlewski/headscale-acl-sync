@@ -14,7 +14,8 @@ their devices and pre-auth keys.
 Every Authentik group whose name starts with `headscale-` becomes a policy group: `headscale-admins`
 becomes `group:admins`. Its members are the active, direct members of the Authentik group, listed by
 their provider ID: the ID that Headscale gives a user at their first sign-in, made of the OIDC issuer and
-the user's hashed ID in Authentik. headscale-acl-sync appends an `@` to each one, because Headscale
+the user's hashed ID in Authentik, and only if they are also members of the `ACCESS_GROUP`.
+headscale-acl-sync appends an `@` to each one, because Headscale
 requires it in a user reference, and adds a comment with the user's email in Authentik, or their
 username if they have no email.
 For example, if Alice and Bob are in the Authentik group `headscale-admins`, the policy gets the
@@ -51,7 +52,9 @@ It syncs when it starts and then every 5 minutes by default.
 
 You need the following:
 
-- Headscale 0.29.8 or later, with `policy.mode: database` and a policy already loaded.
+- Headscale 0.29.8 or a later 0.29 release, with `policy.mode: database` and a policy already loaded.
+  headscale-acl-sync uses the `/api/v1` API, which Headscale 0.30 deprecates, and isn't tested with it.
+  API keys that you created on 0.29 may need to be reissued on later versions.
 - Authentik 2025.12 or later.
 - Headscale users who sign in through Authentik (OIDC), with the default **Subject mode** of the
   Headscale provider in Authentik: **Based on the User's hashed ID**. headscale-acl-sync computes each
@@ -88,15 +91,34 @@ You need the following:
 2. Store both secrets in files that the container user `65534` can read:
 
    ```sh
-   dir=/srv/appdata/headscale_acl_sync/secrets
-   sudo mkdir -p "$dir"
-   printf %s 'AUTHENTIK_TOKEN'   | sudo tee "$dir/acl_sync_authentik_token" >/dev/null
-   printf %s 'HEADSCALE_API_KEY' | sudo tee "$dir/acl_sync_headscale_api_key" >/dev/null
-   sudo chown -R 65534:65534 "$dir"
-   sudo chmod 0400 "$dir"/* && sudo chmod 0500 "$dir"
+   {
+     dir=/srv/appdata/headscale_acl_sync/secrets
+     sudo install -d -m 0700 "$dir"
+     for name in acl_sync_authentik_token acl_sync_headscale_api_key; do
+       printf '%s: ' "$name"; stty -echo; read -r secret; stty echo; echo
+       (umask 077 && printf %s "$secret" | sudo tee "$dir/$name" >/dev/null)
+     done
+     unset secret
+     sudo chown -R 65534:65534 "$dir"
+     sudo sh -c 'chmod 0400 "$1"/* && chmod 0500 "$1"' _ "$dir"
+   }
    ```
 
-   Replace `AUTHENTIK_TOKEN` with the Authentik token and `HEADSCALE_API_KEY` with the key from step 1.
+   Paste the Authentik token first, then the Headscale API key from step 1. The prompts don't echo them,
+   and they stay out of your shell history.
+
+### Restrict sign-in
+
+Let only members of the access group sign in, so that a user who loses access can't sign in again. Use
+one of the following:
+
+- **Headscale:** add the access group, such as `headscale`, to `oidc.allowed_groups` in Headscale's
+  configuration. Authentik must send it in the `groups` claim. Members of its child groups might need
+  their group listed too.
+- **Authentik:** bind the access group to the Headscale application:
+  1. Go to **Applications > Applications** and open the Headscale application.
+  2. On the **Policy / Group / User Bindings** tab, click **Bind existing policy / group / user**.
+  3. On the **Group** tab, select the access group and click **Create**.
 
 ### Start the container
 
@@ -177,12 +199,9 @@ headscale-acl-sync expires every device and every usable pre-auth key of a user 
 member of the `ACCESS_GROUP` or one of its child groups. An expired device disconnects and has to sign
 in again, and an expired pre-auth key can't add devices.
 
-To let only members of the group sign in, so that an expired device can't sign in again through
-Authentik, bind the group to the Headscale application in Authentik:
-
-1. Go to **Applications > Applications** and open the Headscale application.
-2. On the **Policy / Group / User Bindings** tab, click **Bind existing policy / group / user**.
-3. On the **Group** tab, select the group and click **Create**.
+[Restrict sign-in](#restrict-sign-in) to the access group, so that an expired device can't sign in
+again. Users outside the group are also left out of the policy groups, but without that restriction they
+still sign in and get a new device, which the next sync expires.
 
 The following devices and pre-auth keys are never expired:
 
@@ -225,7 +244,7 @@ them.
 | `HEADSCALE_API_KEY_FILE` | `/run/secrets/acl_sync_headscale_api_key` | File with the Headscale API key. |
 | `GROUP_PREFIX` | `headscale-` | Prefix of the Authentik groups to sync, case-sensitive. |
 | `ACCESS_GROUP` | Required | Authentik group whose members, and those of its child groups, keep their devices. Other users' devices and pre-auth keys are expired. Once anyone has signed in to Headscale, at least one member must have, or the sync fails. |
-| `SYNC_INTERVAL` | `5m` | Time between syncs, at least `30s`. |
+| `SYNC_INTERVAL` | `5m` | Time between syncs, at least `30s`. Until the first sync succeeds, it retries every 30 seconds. |
 | `DRY_RUN` | `false` | If `true`, logs the changes instead of writing them or expiring devices and pre-auth keys. |
 
 ## Behavior
@@ -236,12 +255,13 @@ The following table shows how changes in Authentik reach the policy at the next 
 |---|---|
 | A user is removed from `headscale-X` | The user is removed from `group:X`. |
 | A user is deactivated or deleted | The user is removed from every group. |
+| A user is removed from the `ACCESS_GROUP` | The user is removed from every group, even while still in `headscale-X`, and their devices and pre-auth keys are expired. |
 | Group `headscale-X` is deleted, renamed, or has no members | `group:X` is `[]`, so rules that use it match nobody. |
 | A user is only in a child group of `headscale-X` | The user is left out: only direct members count. |
 | A group name has characters other than ASCII letters, digits, `.`, `_`, or `-` after the prefix | The group is skipped, with a warning. |
 | A group is named `headscale`, without the `-` | The group isn't synced, so you can use it as a parent group or as the `ACCESS_GROUP`, for example to restrict sign-ins. |
 
-A failed sync is retried at the next interval. A sync that keeps failing turns the container
+A failed sync is retried at the next interval, or every 30 seconds until the first sync succeeds. A sync that keeps failing turns the container
 [unhealthy](#health-check), even if only one of its parts fails. Devices and pre-auth keys are still
 expired when the group sync fails, and the groups are still synced when a device or pre-auth key can't
 be expired:
@@ -251,7 +271,7 @@ be expired:
 | Authentik's groups or Headscale's devices, users, or pre-auth keys can't be read, the `ACCESS_GROUP` doesn't exist, or no Headscale user is a member of it | The sync fails, and nothing changes. |
 | Headscale has no policy loaded | The sync fails. |
 | The `groups` key appears twice, or is spelled another way that Headscale reads as `groups`, such as `Groups` or `group_s` | The sync fails. |
-| Headscale rejects the new policy | The sync fails, and the previous policy stays active. |
+| Headscale rejects the new policy, for example because a policy `tests` entry fails once a member is removed from a group | The sync fails, and the previous policy stays active, so the groups don't change. Removed members stay in their groups until you fix the policy. Devices are still expired. |
 | Headscale can't expire a device or pre-auth key | The sync fails, and the others are still expired. |
 | Authentik or Headscale is unreachable, or a credential is invalid or expired | The sync fails, and nothing changes. |
 
@@ -281,10 +301,11 @@ time=2026-12-18T10:00:00.000Z level=INFO msg="pre-auth key expired" key=7 owner=
 ```
 
 In dry-run mode, each changed group, expired device, and expired pre-auth key ends with `dry_run=true`.
-A sync that changes nothing logs only warnings about skipped groups:
+A sync that changes nothing logs only warnings about skipped groups and members:
 
 ```text
 time=2026-12-18T10:00:00.000Z level=WARN msg="skipping Authentik group: invalid policy group name after the prefix" group=headscale-a/b
+time=2026-12-18T10:00:00.000Z level=WARN msg="skipping Authentik group member: not in the access group" group=headscale-ops member=bob@example.com
 ```
 
 A failed sync logs `msg="sync failed"` with the reason:
@@ -316,7 +337,9 @@ Docker doesn't restart an unhealthy container. The status shows you that the log
   with no shell or package manager. It runs as the unprivileged user `65534:65534` and works with a
   read-only root filesystem, no capabilities, and `no-new-privileges`.
 - It opens no ports. Tokens are sent only to the configured URLs: redirects aren't followed, and URLs that
-  contain credentials are rejected.
+  contain credentials, a query, or a fragment are rejected.
+- The image holds only the public CA certificates. For a private CA, mount its certificate file and
+  set `SSL_CERT_FILE` to its path.
 - Responses are limited to 16 MiB, and requests time out after 30 seconds.
 - A comment that contains anything other than ASCII letters, digits, spaces, and `@._+-` is written as a quoted
   string with escapes, so a line break in an email or username can't end the comment and add policy.
