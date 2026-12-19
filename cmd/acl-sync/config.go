@@ -96,6 +96,8 @@ func parseBaseURL(raw string) (*url.URL, error) {
 		return nil, errors.New("must start with http:// or https://")
 	case u.Host == "":
 		return nil, errors.New("has no host")
+	case u.RawQuery != "" || u.ForceQuery || u.Fragment != "":
+		return nil, errors.New("must not have a query or a fragment")
 	}
 	return u, nil
 }

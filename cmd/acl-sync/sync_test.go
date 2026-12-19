@@ -141,3 +141,22 @@ func TestSyncLogsChangesOnlyOnceWritten(t *testing.T) {
 		t.Errorf("error %v, logs:\n%s\nwant the error and no change logged", err, logs)
 	}
 }
+
+func TestSyncLeavesMembersOutsideTheAccessGroupOutOfThePolicy(t *testing.T) {
+	ak := &fakeAuthentik{
+		groups: map[string][]authentik.Member{"admin": members("alice", "bob")},
+		access: members("alice"),
+	}
+	hs := &fakeHeadscale{policy: `{"groups": {}}`}
+	s, logs := newTestSyncer(ak, hs)
+
+	mustSync(t, s)
+
+	line := `msg="skipping Authentik group member: not in the access group" group=headscale-admin member=bob@example.com`
+	if !strings.Contains(logs.String(), line) {
+		t.Errorf("logs lack %q:\n%s", line, logs)
+	}
+	if strings.Contains(hs.policy, "bob") || !strings.Contains(hs.policy, "alice-uid") {
+		t.Errorf("policy:\n%s\nwant only alice", hs.policy)
+	}
+}

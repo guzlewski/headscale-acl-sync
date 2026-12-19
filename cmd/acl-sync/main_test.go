@@ -57,11 +57,28 @@ func TestSyncOnceTouchesTheHeartbeatOnlyAfterASuccessfulSync(t *testing.T) {
 			heartbeat := filepath.Join(t.TempDir(), "heartbeat")
 			s, _ := newTestSyncer(&fakeAuthentik{}, &fakeHeadscale{policy: tt.policy})
 
-			syncOnce(t.Context(), s, heartbeat)
+			if ok := syncOnce(t.Context(), s, heartbeat); ok != tt.wantHeartbeat {
+				t.Errorf("syncOnce returned %v, want %v", ok, tt.wantHeartbeat)
+			}
 
 			if _, err := os.Stat(heartbeat); (err == nil) != tt.wantHeartbeat {
 				t.Errorf("heartbeat written: %v, want %v", err == nil, tt.wantHeartbeat)
 			}
 		})
+	}
+}
+
+func TestWaitRetriesQuicklyOnlyUntilTheFirstSuccess(t *testing.T) {
+	for _, tt := range []struct {
+		interval time.Duration
+		synced   bool
+		want     time.Duration
+	}{
+		{time.Hour, false, startupRetry},
+		{time.Hour, true, time.Hour},
+	} {
+		if got := wait(tt.interval, tt.synced); got != tt.want {
+			t.Errorf("wait(%v, %v) = %v, want %v", tt.interval, tt.synced, got, tt.want)
+		}
 	}
 }

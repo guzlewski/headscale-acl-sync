@@ -20,6 +20,9 @@ const heartbeatFile = "/dev/shm/acl-sync.healthy"
 
 const staleAfterIntervals = 3
 
+// revision is the commit that the image was built from, set at link time.
+var revision string
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
 		if err := healthcheck(heartbeatFile, os.Getenv); err != nil {
@@ -41,7 +44,7 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}
-	log.Info("started", "authentik", cfg.authentikURL, "headscale", cfg.headscaleURL, "oidc_issuer", cfg.issuer,
+	log.Info("started", "revision", revision, "authentik", cfg.authentikURL, "headscale", cfg.headscaleURL, "oidc_issuer", cfg.issuer,
 		"prefix", cfg.prefix, "access_group", cfg.accessGroup, "interval", cfg.interval, "dry_run", cfg.dryRun)
 
 	s := &syncer{
@@ -53,20 +56,34 @@ func run(log *slog.Logger) error {
 		dryRun:      cfg.dryRun,
 		log:         log,
 	}
+	synced := false
 	for {
-		syncOnce(context.Background(), s, heartbeatFile)
-		time.Sleep(cfg.interval)
+		ok := syncOnce(context.Background(), s, heartbeatFile)
+		synced = synced || ok
+		time.Sleep(wait(cfg.interval, synced))
 	}
 }
 
-func syncOnce(ctx context.Context, s *syncer, heartbeat string) {
+// startupRetry is how soon to retry until a first sync has succeeded: Authentik or Headscale may still
+// be starting, and a long interval shouldn't leave the tailnet unsynced meanwhile.
+const startupRetry = 30 * time.Second
+
+func wait(interval time.Duration, synced bool) time.Duration {
+	if synced {
+		return interval
+	}
+	return startupRetry
+}
+
+func syncOnce(ctx context.Context, s *syncer, heartbeat string) bool {
 	if err := s.sync(ctx); err != nil {
 		s.log.Error("sync failed", "err", err)
-		return
+		return false
 	}
 	if err := os.WriteFile(heartbeat, []byte("ok\n"), 0o600); err != nil {
 		s.log.Error("writing heartbeat", "err", err)
 	}
+	return true
 }
 
 func healthcheck(path string, getenv func(string) string) error {

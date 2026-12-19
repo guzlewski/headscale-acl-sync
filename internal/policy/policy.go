@@ -67,7 +67,7 @@ func SetGroups(policy string, groups map[string][]string, comments map[string]st
 	return doc.String(), diff(current, wanted, oldComments, comments), nil
 }
 
-// keyDelimiters are ignored, along with case, when Headscale matches a policy key, as in encoding/json/v2.
+// keyDelimiters are ignored, along with case, when Headscale matches a policy key, as in Headscale's go-json-experiment/json.
 var keyDelimiters = strings.NewReplacer("-", "", "_", "")
 
 func groupsIndex(root *hujson.Object) (int, error) {

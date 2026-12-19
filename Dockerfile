@@ -7,9 +7,9 @@ RUN go mod download && go mod verify
 
 COPY cmd ./cmd
 COPY internal ./internal
-ARG TARGETOS TARGETARCH
+ARG TARGETOS TARGETARCH REVISION
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o /out/acl-sync ./cmd/acl-sync
+    go build -trimpath -buildvcs=false -ldflags="-s -w -buildid= -X main.revision=$REVISION" -o /out/acl-sync ./cmd/acl-sync
 
 FROM scratch AS runtime
 

@@ -141,12 +141,9 @@ expected='// Managed by hand, except for the groups
 		"group:admins": [
 			"https://sso.test/alice-uid@", // alice@example.com
 		],
-		"group:dev": [
-			"https://sso.test/bob-uid@", // bob@example.com
-		],
+		"group:dev": [],
 		"group:ops": [
 			"https://sso.test/carol-uid@", // carol@example.com
-			"https://sso.test/frank-uid@", // frank@example.com
 		],
 		"group:retired": [],
 	},
@@ -156,7 +153,9 @@ expected='// Managed by hand, except for the groups
 }'
 [ "$(cat "$WORKDIR/policy")" = "$expected" ] || fail "live: policy:"$'\n'"$(cat "$WORKDIR/policy")"
 pass "live: groups rewritten, policy formatted, comment kept"
-expect_log "$NAME-live" 'msg="group changed" group=group:ops from=[] to="[carol@example.com frank@example.com]"'
+expect_log "$NAME-live" 'msg="group changed" group=group:ops from=[] to=[carol@example.com]'
+expect_log "$NAME-live" 'msg="skipping Authentik group member: not in the access group" group=headscale-dev member=bob@example.com'
+expect_log "$NAME-live" 'msg="skipping Authentik group member: not in the access group" group=headscale-ops member=frank@example.com'
 expect_log "$NAME-live" 'msg="group changed" group=group:retired from=[alice@example.com] to=[]'
 expect_log "$NAME-live" 'msg="node expired" node=bob-phone owner=bob@example.com'
 [ "$(expired)" = 2 ] || fail "live: expired nodes $(expired), want only bob-phone (2)"

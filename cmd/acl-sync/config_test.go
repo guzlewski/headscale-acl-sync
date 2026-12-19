@@ -91,6 +91,8 @@ func TestLoadConfigValidatesValues(t *testing.T) {
 		{"AUTHENTIK_URL", "authentik:9000", "must start with http:// or https://"},
 		{"HEADSCALE_URL", "http://", "has no host"},
 		{"HEADSCALE_URL", "http://user:pass@headscale", "credentials belong in the secret files"},
+		{"AUTHENTIK_URL", "http://authentik?token=x", "AUTHENTIK_URL: must not have a query or a fragment"},
+		{"OIDC_ISSUER", "https://sso.test/#frag", "OIDC_ISSUER: must not have a query or a fragment"},
 		{"HEADSCALE_URL", "http://headscale:port", "HEADSCALE_URL: is not a valid URL"},
 		{"AUTHENTIK_TOKEN_FILE", "/nonexistent", "AUTHENTIK_TOKEN_FILE: open /nonexistent"},
 		{"HEADSCALE_API_KEY_FILE", "/nonexistent", "HEADSCALE_API_KEY_FILE: open /nonexistent"},
